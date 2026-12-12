@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
+import array
 import base64
+import json
+import math
 import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import requests
 import mutagen
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, Encoding, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, USLT
+from mutagen.id3 import APIC, Encoding, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, TXXX, USLT
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
@@ -26,6 +31,13 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
+
+# ===========================================================================
+# DISCOGS API CONFIGURATION
+# Paste your free Discogs Personal Access Token between the quotes below
+# (Get one at: https://www.discogs.com/settings/developers -> Generate new token)
+# ===========================================================================
+DISCOGS_TOKEN = ""
 
 console = Console()
 
@@ -50,11 +62,28 @@ EXT_COLORS = {
     ".ape": "cyan",
 }
 
-USER_AGENT = "UbuntuServerAlbumManager/1.2 (https://github.com/local-cli-tool)"
+COMMON_GENRES = [
+    "Rock", "Progressive Rock", "Classic Rock", "Alternative Rock", "Metal",
+    "Folk", "Blues", "Jazz", "Classical", "Electronic", "Pop", "Soundtrack"
+]
+
+IGNORED_MB_TAGS = {
+    "seen live", "favorites", "favourite", "albums i own", "owned",
+    "cd", "vinyl", "flac", "lossless", "fixme", "check"
+}
+
+USER_AGENT = "UbuntuServerAlbumManager/1.4 (+https://andreos.org)"
+
+# In-memory cache for analyzed Dynamic Range scores: {str(path): dr_int}
+DR_CACHE: Dict[str, int] = {}
+
+
+def get_discogs_token() -> str:
+    return (DISCOGS_TOKEN or os.environ.get("DISCOGS_TOKEN") or "").strip()
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Image & Formatting Helpers
+# Pure-Python Image, Formatting & Audio Signal Helpers
 # ---------------------------------------------------------------------------
 
 def get_image_info(data: bytes) -> Tuple[str, int, int]:
@@ -114,10 +143,113 @@ def format_sample_rate(hz: int) -> str:
     return f"{khz:.1f} kHz"
 
 
+def format_audio_spec(bit_depth: int, sample_rate: int) -> str:
+    sr = format_sample_rate(sample_rate)
+    if bit_depth > 0 and sr != "-":
+        return f"{bit_depth}b/{sr}"
+    return sr
+
+
 def format_bitrate(bps: int) -> str:
     if not bps:
         return "-"
     return f"{int(round(bps / 1000.0))} kbps"
+
+
+def compute_track_dynamic_range(path: Path, sample_rate: int) -> Optional[int]:
+    """
+    Calculate Crest-Factor Dynamic Range (DR value) by decoding audio to 16-bit stereo PCM
+    via flac or ffmpeg in 3-second blocks.
+    """
+    sr = sample_rate if sample_rate > 0 else 44100
+    cmd: Optional[List[str]] = None
+
+    if path.suffix.lower() == ".flac" and shutil.which("flac"):
+        cmd = [
+            "flac", "-d", "-c", "--silent",
+            "--force-raw-format", "--endian=little", "--sign=signed",
+            str(path),
+        ]
+        # Note: flac raw output preserves native bit depth; use ffmpeg when available for uniform s16le
+        if shutil.which("ffmpeg"):
+            cmd = [
+                "ffmpeg", "-v", "error", "-i", str(path),
+                "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", str(sr), "-",
+            ]
+    elif shutil.which("ffmpeg"):
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", str(path),
+            "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", str(sr), "-",
+        ]
+
+    if not cmd:
+        return None
+
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert proc.stdout is not None
+        block_frames = sr * 3
+        bytes_per_block = block_frames * 4  # 2 channels * 2 bytes (s16le)
+        block_rms_l: List[float] = []
+        block_rms_r: List[float] = []
+        block_peak_l: List[float] = []
+        block_peak_r: List[float] = []
+
+        while True:
+            chunk = proc.stdout.read(bytes_per_block)
+            if not chunk or len(chunk) < 4:
+                break
+            usable = len(chunk) - (len(chunk) % 4)
+            samples = array.array("h")
+            samples.frombytes(chunk[:usable])
+            if sys.byteorder != "little":
+                samples.byteswap()
+
+            n_frames = len(samples) // 2
+            if n_frames == 0:
+                continue
+
+            sum_sq_l = 0.0
+            sum_sq_r = 0.0
+            pk_l = 0
+            pk_r = 0
+            for i in range(0, len(samples), 2):
+                sl = abs(samples[i])
+                sr_val = abs(samples[i + 1])
+                if sl > pk_l:
+                    pk_l = sl
+                if sr_val > pk_r:
+                    pk_r = sr_val
+                sum_sq_l += sl * sl
+                sum_sq_r += sr_val * sr_val
+
+            block_rms_l.append(math.sqrt(sum_sq_l / n_frames) / 32768.0)
+            block_rms_r.append(math.sqrt(sum_sq_r / n_frames) / 32768.0)
+            block_peak_l.append(pk_l / 32768.0)
+            block_peak_r.append(pk_r / 32768.0)
+
+        proc.wait(timeout=15)
+
+        def _channel_dr(rms_list: List[float], pk_list: List[float]) -> Optional[float]:
+            if not rms_list or not pk_list:
+                return None
+            rms_sorted = sorted(rms_list, reverse=True)
+            top_n = max(1, int(math.ceil(len(rms_sorted) * 0.20)))
+            rms_20 = math.sqrt(sum(r * r for r in rms_sorted[:top_n]) / top_n)
+            pk_sorted = sorted(pk_list, reverse=True)
+            ref_pk = pk_sorted[1] if len(pk_sorted) > 1 else pk_sorted[0]
+            if rms_20 <= 1e-9 or ref_pk <= 1e-9:
+                return None
+            return 20.0 * math.log10(ref_pk / rms_20)
+
+        dr_l = _channel_dr(block_rms_l, block_peak_l)
+        dr_r = _channel_dr(block_rms_r, block_peak_r)
+        vals = [v for v in (dr_l, dr_r) if v is not None]
+        if not vals:
+            return None
+        return max(1, int(round(sum(vals) / len(vals))))
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -139,11 +271,15 @@ class TrackInfo:
     duration_sec: float = 0.0
     bitrate_bps: int = 0
     sample_rate: int = 0
+    bit_depth: int = 0
     has_embedded_art: bool = False
     art_dims: Tuple[int, int] = (0, 0)
     has_lyrics: bool = False
     lyrics_synced: bool = False
     lyrics_text: str = ""
+    rg_track_gain: str = ""
+    rg_album_gain: str = ""
+    dr_score: Optional[int] = None
 
 
 @dataclass
@@ -175,8 +311,20 @@ class AlbumGroup:
 
     @property
     def display_genre(self) -> str:
-        genres = [t.genre for t in self.tracks if t.genre.strip()]
+        genres = [t.genre.strip() for t in self.tracks if t.genre.strip()]
         return max(set(genres), key=genres.count) if genres else ""
+
+    @property
+    def display_rg(self) -> str:
+        gains = [t.rg_album_gain.strip() or t.rg_track_gain.strip() for t in self.tracks if (t.rg_album_gain or t.rg_track_gain).strip()]
+        return gains[0] if gains else ""
+
+    @property
+    def display_dr(self) -> Optional[int]:
+        scores = [t.dr_score for t in self.tracks if t.dr_score is not None]
+        if not scores:
+            return None
+        return int(round(sum(scores) / len(scores)))
 
     @property
     def total_duration_sec(self) -> float:
@@ -188,8 +336,20 @@ class AlbumGroup:
         has_album = sum(1 for t in self.tracks if t.album.strip())
         has_title = sum(1 for t in self.tracks if t.title.strip())
         has_track = sum(1 for t in self.tracks if t.track_num.strip())
+        has_genre = sum(1 for t in self.tracks if t.genre.strip())
         has_lyr = sum(1 for t in self.tracks if t.has_lyrics)
+        has_rg = sum(1 for t in self.tracks if (t.rg_track_gain or t.rg_album_gain).strip())
         year = self.display_year
+        genre_val = self.display_genre
+
+        if has_genre == total and genre_val:
+            genre_str = f"✓ ({genre_val})"
+        elif has_genre > 0 and genre_val:
+            genre_str = f"{has_genre}/{total} ({genre_val})"
+        else:
+            genre_str = "✗"
+
+        rg_str = f"✓ ({self.display_rg})" if has_rg == total else (f"{has_rg}/{total}" if has_rg > 0 else "✗")
 
         parts = [
             f"Tracks:{total}",
@@ -198,10 +358,12 @@ class AlbumGroup:
             f"Titles:{'✓' if has_title == total else f'{has_title}/{total}'}",
             f"Track#:{'✓' if has_track == total else f'{has_track}/{total}'}",
             f"Year:{year if year else '✗'}",
+            f"Genre:{genre_str}",
             f"Lyrics:{'✓' if has_lyr == total else (f'{has_lyr}/{total}' if has_lyr > 0 else '✗')}",
+            f"RG:{rg_str}",
         ]
-        if self.display_genre:
-            parts.append(f"Genre:{self.display_genre}")
+        if self.display_dr is not None:
+            parts.append(f"DR:{self.display_dr}")
         return " | ".join(parts)
 
     def art_summary(self) -> Tuple[str, str]:
@@ -240,6 +402,10 @@ def read_track(path: Path) -> Optional[TrackInfo]:
 
     length = float(getattr(audio.info, "length", 0.0) or 0.0)
     sample_rate = int(getattr(audio.info, "sample_rate", 0) or 0)
+    bit_depth = int(getattr(audio.info, "bits_per_sample", 0) or 0)
+    if bit_depth == 0 and ext in {".dsf", ".dff"}:
+        bit_depth = 1
+
     bitrate = int(getattr(audio.info, "bitrate", 0) or 0)
     if bitrate == 0 and length > 0:
         try:
@@ -253,6 +419,8 @@ def read_track(path: Path) -> Optional[TrackInfo]:
         duration_sec=length,
         bitrate_bps=bitrate,
         sample_rate=sample_rate,
+        bit_depth=bit_depth,
+        dr_score=DR_CACHE.get(str(path.resolve())),
     )
 
     tags = audio.tags
@@ -266,9 +434,11 @@ def read_track(path: Path) -> Optional[TrackInfo]:
             info.album = (tags.get("album") or [""])[0]
             info.album_artist = (tags.get("albumartist") or [""])[0]
             info.date = (tags.get("date") or tags.get("year") or [""])[0]
-            info.genre = (tags.get("genre") or [""])[0]
+            info.genre = ", ".join(g for g in (tags.get("genre") or []) if g.strip())
             info.track_num = _parse_num_str((tags.get("tracknumber") or [""])[0])
             info.disc_num = _parse_num_str((tags.get("discnumber") or [""])[0])
+            info.rg_track_gain = (tags.get("replaygain_track_gain") or [""])[0]
+            info.rg_album_gain = (tags.get("replaygain_album_gain") or [""])[0]
 
             lyr_vals = tags.get("lyrics") or tags.get("unsyncedlyrics") or []
             if lyr_vals:
@@ -295,13 +465,21 @@ def read_track(path: Path) -> Optional[TrackInfo]:
             info.album = (tags.get("\xa9alb") or [""])[0]
             info.album_artist = (tags.get("aART") or [""])[0]
             info.date = (tags.get("\xa9day") or [""])[0]
-            info.genre = (tags.get("\xa9gen") or [""])[0]
+            info.genre = ", ".join(str(g) for g in (tags.get("\xa9gen") or []) if str(g).strip())
             if tags.get("trkn"):
                 info.track_num = str(tags["trkn"][0][0])
             if tags.get("disk"):
                 info.disc_num = str(tags["disk"][0][0])
             if tags.get("\xa9lyr"):
                 lyr_found = str(tags["\xa9lyr"][0]).strip()
+            for rg_key, attr in (
+                ("----:com.apple.iTunes:replaygain_track_gain", "rg_track_gain"),
+                ("----:com.apple.iTunes:replaygain_album_gain", "rg_album_gain"),
+            ):
+                vals = tags.get(rg_key)
+                if vals:
+                    raw_v = vals[0]
+                    setattr(info, attr, raw_v.decode("utf-8", errors="ignore") if isinstance(raw_v, (bytes, bytearray)) else str(raw_v))
             if tags.get("covr"):
                 info.has_embedded_art = True
                 _, w, h = get_image_info(bytes(tags["covr"][0]))
@@ -318,9 +496,18 @@ def read_track(path: Path) -> Optional[TrackInfo]:
             info.album = _id3_text("TALB")
             info.album_artist = _id3_text("TPE2")
             info.date = _id3_text("TDRC") or _id3_text("TYER")
-            info.genre = _id3_text("TCON")
+            tcon = tags.get("TCON")
+            info.genre = ", ".join(str(x) for x in tcon.text if str(x).strip()) if tcon and getattr(tcon, "text", None) else ""
             info.track_num = _parse_num_str(_id3_text("TRCK"))
             info.disc_num = _parse_num_str(_id3_text("TPOS"))
+
+            if hasattr(tags, "getall"):
+                for txxx in tags.getall("TXXX"):
+                    desc = (getattr(txxx, "desc", "") or "").lower()
+                    if desc == "replaygain_track_gain" and getattr(txxx, "text", None):
+                        info.rg_track_gain = str(txxx.text[0])
+                    elif desc == "replaygain_album_gain" and getattr(txxx, "text", None):
+                        info.rg_album_gain = str(txxx.text[0])
 
             uslts = tags.getall("USLT") if hasattr(tags, "getall") else []
             sylts = tags.getall("SYLT") if hasattr(tags, "getall") else []
@@ -336,7 +523,6 @@ def read_track(path: Path) -> Optional[TrackInfo]:
                 _, w, h = get_image_info(apics[0].data)
                 info.art_dims = (w, h)
 
-    # Check sidecar .lrc file if no embedded lyrics found
     if not lyr_found:
         sidecar_lrc = path.with_suffix(".lrc")
         if sidecar_lrc.is_file():
@@ -352,6 +538,49 @@ def read_track(path: Path) -> Optional[TrackInfo]:
             info.lyrics_synced = is_synced_lrc(lyr_found)
 
     return info
+
+
+def extract_embedded_art_bytes(path: Path) -> Optional[bytes]:
+    try:
+        audio = mutagen.File(str(path))
+    except Exception:
+        return None
+    if audio is None or audio.tags is None:
+        return None
+    tags = audio.tags
+    if isinstance(audio, FLAC) and audio.pictures:
+        return audio.pictures[0].data
+    if isinstance(audio, (OggVorbis, OggOpus)) and tags.get("metadata_block_picture"):
+        try:
+            return Picture(base64.b64decode(tags["metadata_block_picture"][0])).data
+        except Exception:
+            return None
+    if isinstance(audio, MP4) and tags.get("covr"):
+        return bytes(tags["covr"][0])
+    if hasattr(tags, "getall"):
+        apics = tags.getall("APIC")
+        if apics:
+            return apics[0].data
+    return None
+
+
+def clear_embedded_art(path: Path) -> bool:
+    try:
+        audio = mutagen.File(str(path))
+        if audio is None or audio.tags is None:
+            return False
+        if isinstance(audio, FLAC):
+            audio.clear_pictures()
+        elif isinstance(audio, (OggVorbis, OggOpus)):
+            audio.tags.pop("metadata_block_picture", None)
+        elif isinstance(audio, MP4):
+            audio.tags.pop("covr", None)
+        elif hasattr(audio.tags, "delall"):
+            audio.tags.delall("APIC")
+        audio.save()
+        return True
+    except Exception:
+        return False
 
 
 def write_track_metadata(
@@ -392,6 +621,8 @@ def write_track_metadata(
             "total_tracks": "totaltracks",
             "disc_num": "discnumber",
             "total_discs": "totaldiscs",
+            "rg_track_gain": "replaygain_track_gain",
+            "rg_album_gain": "replaygain_album_gain",
         }
         for key, tag_name in simple_map.items():
             val = updates.get(key)
@@ -445,20 +676,28 @@ def write_track_metadata(
                     tags[atom] = [str(val)]
 
         if updates.get("track_num") is not None:
-            try:
-                t_num = int(str(updates["track_num"]).split("/")[0])
-                t_tot = int(updates.get("total_tracks") or 0)
-                tags["trkn"] = [(t_num, t_tot)]
-            except ValueError:
-                pass
+            val = str(updates["track_num"]).strip()
+            if val == "":
+                tags.pop("trkn", None)
+            else:
+                try:
+                    t_num = int(val.split("/")[0])
+                    t_tot = int(updates.get("total_tracks") or 0)
+                    tags["trkn"] = [(t_num, t_tot)]
+                except ValueError:
+                    pass
 
         if updates.get("disc_num") is not None:
-            try:
-                d_num = int(str(updates["disc_num"]).split("/")[0])
-                d_tot = int(updates.get("total_discs") or 0)
-                tags["disk"] = [(d_num, d_tot)]
-            except ValueError:
-                pass
+            val = str(updates["disc_num"]).strip()
+            if val == "":
+                tags.pop("disk", None)
+            else:
+                try:
+                    d_num = int(val.split("/")[0])
+                    d_tot = int(updates.get("total_discs") or 0)
+                    tags["disk"] = [(d_num, d_tot)]
+                except ValueError:
+                    pass
 
         if lyrics_text is not None:
             if lyrics_text == "":
@@ -490,16 +729,37 @@ def write_track_metadata(
         _set_text(TCON, "TCON", updates.get("genre"))
 
         if updates.get("track_num") is not None:
-            t_num = str(updates["track_num"]).split("/")[0]
-            t_tot = updates.get("total_tracks")
-            trck = f"{t_num}/{t_tot}" if t_tot else t_num
-            _set_text(TRCK, "TRCK", trck)
+            raw_t = str(updates["track_num"]).strip()
+            if raw_t == "":
+                tags.delall("TRCK")
+            else:
+                t_num = raw_t.split("/")[0]
+                t_tot = updates.get("total_tracks")
+                trck = f"{t_num}/{t_tot}" if t_tot else t_num
+                _set_text(TRCK, "TRCK", trck)
 
         if updates.get("disc_num") is not None:
-            d_num = str(updates["disc_num"]).split("/")[0]
-            d_tot = updates.get("total_discs")
-            tpos = f"{d_num}/{d_tot}" if d_tot else d_num
-            _set_text(TPOS, "TPOS", tpos)
+            raw_d = str(updates["disc_num"]).strip()
+            if raw_d == "":
+                tags.delall("TPOS")
+            else:
+                d_num = raw_d.split("/")[0]
+                d_tot = updates.get("total_discs")
+                tpos = f"{d_num}/{d_tot}" if d_tot else d_num
+                _set_text(TPOS, "TPOS", tpos)
+
+        for rg_key, desc_name in (
+            ("rg_track_gain", "replaygain_track_gain"),
+            ("rg_album_gain", "replaygain_album_gain"),
+        ):
+            rg_val = updates.get(rg_key)
+            if rg_val is not None and hasattr(tags, "getall"):
+                kept = [f for f in tags.getall("TXXX") if (getattr(f, "desc", "") or "").lower() != desc_name]
+                tags.delall("TXXX")
+                for f in kept:
+                    tags.add(f)
+                if rg_val != "":
+                    tags.add(TXXX(encoding=3, desc=desc_name, text=[str(rg_val)]))
 
         if lyrics_text is not None:
             tags.delall("USLT")
@@ -515,7 +775,6 @@ def write_track_metadata(
     else:
         return False
 
-    # Save .lrc sidecar file when synced lyrics are written
     if lyrics_text and save_lrc_sidecar and is_synced_lrc(lyrics_text):
         try:
             path.with_suffix(".lrc").write_text(lyrics_text + "\n", encoding="utf-8")
@@ -526,7 +785,208 @@ def write_track_metadata(
 
 
 # ---------------------------------------------------------------------------
-# Directory Scanner (Strictly Bounded to BASE_DIR)
+# Undo Snapshot System (#12 - .albumz-undo.json inside BASE_DIR)
+# ---------------------------------------------------------------------------
+
+UNDO_FILENAME = ".albumz-undo.json"
+
+
+def get_undo_path(base_dir: Path) -> Path:
+    return base_dir / UNDO_FILENAME
+
+
+def save_undo_snapshot(
+    base_dir: Path,
+    description: str,
+    tracks: Optional[List[TrackInfo]] = None,
+    rename_pairs: Optional[List[Tuple[Path, Path]]] = None,
+    include_art_bytes: bool = False,
+    cover_folder: Optional[Path] = None,
+):
+    """Persist reversible snapshot of tags/artwork/sidecars/filenames inside base_dir."""
+    files_data: List[Dict[str, Any]] = []
+    if tracks:
+        for tr in tracks:
+            if not is_within_base(tr.path, base_dir) or not tr.path.is_file():
+                continue
+            lrc_path = tr.path.with_suffix(".lrc")
+            sidecar_text = None
+            if lrc_path.is_file():
+                try:
+                    sidecar_text = lrc_path.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    pass
+
+            art_b64 = ""
+            if include_art_bytes and tr.has_embedded_art:
+                raw_art = extract_embedded_art_bytes(tr.path)
+                if raw_art:
+                    art_b64 = base64.b64encode(raw_art).decode("ascii")
+
+            files_data.append({
+                "path": str(tr.path.resolve()),
+                "tags": {
+                    "title": tr.title,
+                    "artist": tr.artist,
+                    "album": tr.album,
+                    "album_artist": tr.album_artist,
+                    "date": tr.date,
+                    "genre": tr.genre,
+                    "track_num": tr.track_num,
+                    "disc_num": tr.disc_num,
+                    "rg_track_gain": tr.rg_track_gain,
+                    "rg_album_gain": tr.rg_album_gain,
+                },
+                "lyrics_text": tr.lyrics_text if tr.has_lyrics else "",
+                "sidecar_lrc": sidecar_text,
+                "include_art": include_art_bytes,
+                "art_b64": art_b64,
+            })
+
+    renames_data: List[Dict[str, str]] = []
+    if rename_pairs:
+        for old_p, new_p in rename_pairs:
+            renames_data.append({
+                "old_path": str(old_p.resolve()),
+                "new_path": str(new_p.resolve()),
+            })
+
+    folder_cover_backup: Optional[Dict[str, str]] = None
+    if cover_folder and is_within_base(cover_folder, base_dir):
+        existing_c = find_folder_cover(cover_folder)
+        if existing_c and existing_c.is_file():
+            try:
+                folder_cover_backup = {
+                    "folder": str(cover_folder.resolve()),
+                    "filename": existing_c.name,
+                    "data_b64": base64.b64encode(existing_c.read_bytes()).decode("ascii"),
+                }
+            except OSError:
+                pass
+        else:
+            folder_cover_backup = {
+                "folder": str(cover_folder.resolve()),
+                "filename": "",
+                "data_b64": "",
+            }
+
+    snapshot = {
+        "description": description,
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "files": files_data,
+        "renames": renames_data,
+        "folder_cover": folder_cover_backup,
+    }
+    try:
+        get_undo_path(base_dir).write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def get_undo_summary(base_dir: Path) -> Optional[Tuple[str, str]]:
+    up = get_undo_path(base_dir)
+    if not up.is_file():
+        return None
+    try:
+        data = json.loads(up.read_text(encoding="utf-8"))
+        return (data.get("description", "Last operation"), data.get("timestamp", ""))
+    except Exception:
+        return None
+
+
+def action_perform_undo(base_dir: Path):
+    up = get_undo_path(base_dir)
+    if not up.is_file():
+        console.print("[yellow]No undo snapshot available in this directory.[/yellow]")
+        return
+
+    try:
+        data = json.loads(up.read_text(encoding="utf-8"))
+    except Exception:
+        console.print("[red]Undo snapshot file is corrupted.[/red]")
+        return
+
+    desc = data.get("description", "Last operation")
+    ts = data.get("timestamp", "")
+    console.print(f"\n[bold yellow]Last Recorded Operation:[/bold yellow] {desc}  [dim]({ts})[/dim]")
+    if not Confirm.ask("Revert this operation now?", default=True):
+        return
+
+    # 1. Revert any file renames
+    reverted_renames = 0
+    for item in data.get("renames", []):
+        old_p = Path(item["old_path"])
+        new_p = Path(item["new_path"])
+        if is_within_base(old_p, base_dir) and is_within_base(new_p, base_dir) and new_p.is_file() and not old_p.exists():
+            new_p.rename(old_p)
+            new_lrc = new_p.with_suffix(".lrc")
+            if new_lrc.is_file():
+                try:
+                    new_lrc.rename(old_p.with_suffix(".lrc"))
+                except OSError:
+                    pass
+            reverted_renames += 1
+
+    # 2. Revert metadata, lyrics, sidecars & embedded cover art
+    reverted_files = 0
+    for entry in data.get("files", []):
+        fp = Path(entry["path"])
+        if not is_within_base(fp, base_dir) or not fp.is_file():
+            continue
+        tags = entry.get("tags", {})
+        lyr_text = entry.get("lyrics_text", "")
+        art_bytes = base64.b64decode(entry["art_b64"]) if entry.get("art_b64") else None
+
+        if entry.get("include_art") and not art_bytes:
+            clear_embedded_art(fp)
+
+        if write_track_metadata(fp, tags, cover_bytes=art_bytes, lyrics_text=lyr_text, save_lrc_sidecar=False):
+            reverted_files += 1
+
+        lrc_p = fp.with_suffix(".lrc")
+        orig_sidecar = entry.get("sidecar_lrc")
+        if orig_sidecar is None:
+            if lrc_p.is_file():
+                try:
+                    lrc_p.unlink()
+                except OSError:
+                    pass
+        else:
+            try:
+                lrc_p.write_text(orig_sidecar, encoding="utf-8")
+            except OSError:
+                pass
+
+    # 3. Revert folder cover file if backed up
+    fc = data.get("folder_cover")
+    if fc and fc.get("folder"):
+        f_dir = Path(fc["folder"])
+        if is_within_base(f_dir, base_dir) and f_dir.is_dir():
+            for cname in ("cover.jpg", "cover.jpeg", "cover.png"):
+                cp = f_dir / cname
+                if cp.is_file():
+                    try:
+                        cp.unlink()
+                    except OSError:
+                        pass
+            if fc.get("filename") and fc.get("data_b64"):
+                try:
+                    (f_dir / fc["filename"]).write_bytes(base64.b64decode(fc["data_b64"]))
+                except OSError:
+                    pass
+
+    try:
+        up.unlink()
+    except OSError:
+        pass
+
+    console.print(
+        f"[bold green]✓ Undo complete (restored {reverted_files} tag records, {reverted_renames} filenames).[/bold green]"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Directory Scanner & Conflict Detector (#11)
 # ---------------------------------------------------------------------------
 
 def is_within_base(target: Path, base_dir: Path) -> bool:
@@ -559,6 +1019,37 @@ def track_sort_key(t: TrackInfo):
     except ValueError:
         tr = 9999
     return (d, tr, t.path.name.lower())
+
+
+def detect_group_conflicts(group: AlbumGroup) -> List[str]:
+    """Detect duplicate track numbers or mixed-format copies of the same song (#11)."""
+    warnings: List[str] = []
+
+    # 1. Duplicate (disc, track_num)
+    by_slot: Dict[Tuple[str, int], List[TrackInfo]] = {}
+    for t in group.tracks:
+        if t.track_num.isdigit():
+            d_key = t.disc_num if t.disc_num.isdigit() else "1"
+            by_slot.setdefault((d_key, int(t.track_num)), []).append(t)
+
+    for (d_key, t_num), items in sorted(by_slot.items()):
+        if len(items) > 1:
+            names = ", ".join(f"{x.path.name}" for x in items)
+            warnings.append(f"Duplicate Track #{t_num:02d} (Disc {d_key}): {names}")
+
+    # 2. Same normalized stem across different extensions (e.g., Song.flac + Song.mp3)
+    by_stem: Dict[str, List[TrackInfo]] = {}
+    for t in group.tracks:
+        norm_stem = re.sub(r"\s+", " ", t.path.stem.strip().lower())
+        by_stem.setdefault(norm_stem, []).append(t)
+
+    for stem, items in sorted(by_stem.items()):
+        exts = {x.ext for x in items}
+        if len(items) > 1 and len(exts) > 1:
+            names = ", ".join(x.path.name for x in items)
+            warnings.append(f"Mixed-format duplicate files: {names}")
+
+    return warnings
 
 
 def scan_base_dir(base_dir: Path) -> List[AlbumGroup]:
@@ -611,7 +1102,7 @@ def scan_base_dir(base_dir: Path) -> List[AlbumGroup]:
 
 
 # ---------------------------------------------------------------------------
-# Online Metadata, Cover Art & Multi-Source Lyrics Search
+# Online Metadata, Cover Art & Multi-Source Lyrics Search (MB, iTunes, Discogs)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -630,7 +1121,7 @@ class OnlineRelease:
 
 @dataclass
 class OnlineLyricsResult:
-    source: str          # "LRCLIB", "Lyrics.ovh", or "ChartLyrics"
+    source: str
     artist: str
     track_name: str
     album_name: str
@@ -647,7 +1138,7 @@ class OnlineLyricsResult:
         return bool(self.synced_lyrics and self.synced_lyrics.strip())
 
 
-def search_musicbrainz(query: str, limit: int = 8) -> List[OnlineRelease]:
+def search_musicbrainz(query: str, limit: int = 5) -> List[OnlineRelease]:
     results: List[OnlineRelease] = []
     url = "https://musicbrainz.org/ws/2/release/"
     params = {"query": query, "fmt": "json", "limit": limit}
@@ -675,6 +1166,13 @@ def search_musicbrainz(query: str, limit: int = 8) -> List[OnlineRelease]:
         has_caa = rel.get("cover-art-archive", {}).get("front", False)
         art_url = f"https://coverartarchive.org/release/{mbid}/front" if (mbid and has_caa) else ""
 
+        rel_tags = rel.get("tags") or []
+        valid_tags = [
+            t.get("name", "") for t in sorted(rel_tags, key=lambda x: x.get("count", 0), reverse=True)
+            if t.get("name", "").lower() not in IGNORED_MB_TAGS
+        ]
+        preview_genre = valid_tags[0].title() if valid_tags else ""
+
         results.append(
             OnlineRelease(
                 source="MusicBrainz",
@@ -682,7 +1180,7 @@ def search_musicbrainz(query: str, limit: int = 8) -> List[OnlineRelease]:
                 artist=artist,
                 album=title,
                 year=date,
-                genre="",
+                genre=preview_genre,
                 track_count=t_count,
                 country_or_format=f"{country} {fmt}".strip() or "Release",
                 art_url=art_url,
@@ -691,9 +1189,27 @@ def search_musicbrainz(query: str, limit: int = 8) -> List[OnlineRelease]:
     return results
 
 
+def _extract_best_mb_genre(data: dict) -> str:
+    rg = data.get("release-group") or {}
+    for bucket in (data.get("genres") or [], rg.get("genres") or []):
+        if bucket:
+            ranked = sorted(bucket, key=lambda g: g.get("count", 0), reverse=True)
+            name = (ranked[0].get("name") or "").strip()
+            if name:
+                return name.title()
+    for bucket in (data.get("tags") or [], rg.get("tags") or []):
+        if bucket:
+            ranked = sorted(bucket, key=lambda t: t.get("count", 0), reverse=True)
+            for item in ranked:
+                name = (item.get("name") or "").strip()
+                if name and name.lower() not in IGNORED_MB_TAGS:
+                    return name.title()
+    return ""
+
+
 def fetch_musicbrainz_details(rel: OnlineRelease) -> OnlineRelease:
     url = f"https://musicbrainz.org/ws/2/release/{rel.release_id}"
-    params = {"inc": "recordings+artist-credits+genres", "fmt": "json"}
+    params = {"inc": "recordings+artist-credits+genres+tags+release-groups", "fmt": "json"}
     headers = {"User-Agent": USER_AGENT}
     try:
         resp = requests.get(url, params=params, headers=headers, timeout=10)
@@ -702,9 +1218,9 @@ def fetch_musicbrainz_details(rel: OnlineRelease) -> OnlineRelease:
     except Exception:
         return rel
 
-    genres = data.get("genres") or []
-    if genres:
-        rel.genre = genres[0].get("name", "").title()
+    extracted_genre = _extract_best_mb_genre(data)
+    if extracted_genre:
+        rel.genre = extracted_genre
 
     tracks_out: List[Dict[str, str]] = []
     media_list = data.get("media") or []
@@ -728,7 +1244,7 @@ def fetch_musicbrainz_details(rel: OnlineRelease) -> OnlineRelease:
     return rel
 
 
-def search_itunes(query: str, limit: int = 8) -> List[OnlineRelease]:
+def search_itunes(query: str, limit: int = 5) -> List[OnlineRelease]:
     results: List[OnlineRelease] = []
     url = "https://itunes.apple.com/search"
     params = {"term": query, "entity": "album", "limit": limit}
@@ -783,17 +1299,178 @@ def fetch_itunes_details(rel: OnlineRelease) -> OnlineRelease:
     return rel
 
 
+def _clean_discogs_artist(name: str) -> str:
+    return re.sub(r"\s*\(\d+\)$", "", name or "").strip()
+
+
+def search_discogs(query: str, limit: int = 5) -> List[OnlineRelease]:
+    token = get_discogs_token()
+    if not token:
+        return []
+    results: List[OnlineRelease] = []
+    url = "https://api.discogs.com/database/search"
+    params = {"q": query, "type": "release", "per_page": limit}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Authorization": f"Discogs token={token}",
+    }
+    try:
+        resp = requests.get(url, params=params, headers=headers, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception:
+        return results
+
+    for item in data.get("results", []):
+        rel_id = str(item.get("id", ""))
+        raw_title = item.get("title", "")
+        if " - " in raw_title:
+            raw_art, raw_alb = raw_title.split(" - ", 1)
+        else:
+            raw_art, raw_alb = "", raw_title
+
+        artist = _clean_discogs_artist(raw_art)
+        album = raw_alb.strip()
+        year = str(item.get("year") or "")[:4]
+
+        combined_genres: List[str] = []
+        for g in list(item.get("genre") or []) + list(item.get("style") or []):
+            gc = str(g).strip()
+            if gc and gc not in combined_genres:
+                combined_genres.append(gc)
+        genre_str = ", ".join(combined_genres[:3])
+
+        country = item.get("country") or ""
+        fmts = ", ".join((item.get("format") or [])[:2])
+        cover_url = item.get("cover_image") or ""
+        if "spacer.gif" in cover_url:
+            cover_url = ""
+
+        results.append(
+            OnlineRelease(
+                source="Discogs",
+                release_id=rel_id,
+                artist=artist,
+                album=album,
+                year=year,
+                genre=genre_str,
+                track_count=0,
+                country_or_format=f"{country} {fmts}".strip() or "Discogs",
+                art_url=cover_url,
+            )
+        )
+    return results
+
+
+def fetch_discogs_details(rel: OnlineRelease) -> OnlineRelease:
+    token = get_discogs_token()
+    if not token:
+        return rel
+    url = f"https://api.discogs.com/releases/{rel.release_id}"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Authorization": f"Discogs token={token}",
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception:
+        return rel
+
+    artists = data.get("artists") or []
+    if artists:
+        art_parts = []
+        for a in artists:
+            nm = _clean_discogs_artist(a.get("name", ""))
+            join = a.get("join", "")
+            art_parts.append(f"{nm} {join}".strip() if join else nm)
+        joined_art = " ".join(art_parts).strip()
+        if joined_art:
+            rel.artist = joined_art
+
+    if data.get("title"):
+        rel.album = data["title"].strip()
+    if data.get("year"):
+        rel.year = str(data["year"])[:4]
+
+    combined_genres: List[str] = []
+    for g in list(data.get("genres") or []) + list(data.get("styles") or []):
+        gc = str(g).strip()
+        if gc and gc not in combined_genres:
+            combined_genres.append(gc)
+    if combined_genres:
+        rel.genre = ", ".join(combined_genres[:3])
+
+    images = data.get("images") or []
+    if images:
+        primary = next((im for im in images if im.get("type") == "primary"), images[0])
+        hi_url = primary.get("uri") or primary.get("resource_url") or ""
+        if hi_url and "spacer.gif" not in hi_url:
+            rel.art_url = hi_url
+
+    raw_tracks = [t for t in (data.get("tracklist") or []) if t.get("type_") == "track"]
+    tracks_out: List[Dict[str, str]] = []
+    discs_seen: List[str] = []
+    parsed_items: List[Tuple[str, str, str]] = []
+
+    for idx, tr in enumerate(raw_tracks, start=1):
+        pos = str(tr.get("position") or "").strip()
+        title = str(tr.get("title") or "").strip()
+        m = re.match(r"^(?:CD)?(\d+)[-–.](\d+)$", pos, re.IGNORECASE)
+        if m:
+            d_num, t_num = m.group(1), str(int(m.group(2)))
+        else:
+            d_num = "1"
+            t_num = str(int(pos)) if pos.isdigit() else str(idx)
+        if d_num not in discs_seen:
+            discs_seen.append(d_num)
+        parsed_items.append((d_num, t_num, title))
+
+    total_discs = max(1, len(discs_seen))
+    per_disc_counts: Dict[str, int] = {}
+    for d_num, _, _ in parsed_items:
+        per_disc_counts[d_num] = per_disc_counts.get(d_num, 0) + 1
+
+    for d_num, t_num, title in parsed_items:
+        tracks_out.append({
+            "disc": d_num,
+            "total_discs": str(total_discs),
+            "track": t_num,
+            "total_tracks": str(per_disc_counts.get(d_num, len(parsed_items))),
+            "title": title,
+        })
+
+    rel.tracks = tracks_out
+    rel.track_count = len(tracks_out)
+    return rel
+
+
+def fetch_release_details(rel: OnlineRelease) -> OnlineRelease:
+    if rel.source == "MusicBrainz":
+        return fetch_musicbrainz_details(rel)
+    if rel.source == "Discogs":
+        return fetch_discogs_details(rel)
+    return fetch_itunes_details(rel)
+
+
 def search_all_databases(query: str) -> List[OnlineRelease]:
-    with console.status(f"[cyan]Searching MusicBrainz & iTunes for '{query}'...[/cyan]"):
-        mb = search_musicbrainz(query, limit=6)
-        it = search_itunes(query, limit=6)
-    return mb + it
+    has_discogs = bool(get_discogs_token())
+    label = "MusicBrainz, iTunes & Discogs" if has_discogs else "MusicBrainz & iTunes"
+    with console.status(f"[cyan]Searching {label} for '{query}'...[/cyan]"):
+        mb = search_musicbrainz(query, limit=5)
+        it = search_itunes(query, limit=5)
+        dg = search_discogs(query, limit=5) if has_discogs else []
+    return mb + it + dg
 
 
 def download_artwork(url: str) -> Optional[bytes]:
     if not url:
         return None
     headers = {"User-Agent": USER_AGENT}
+    token = get_discogs_token()
+    if "discogs.com" in url and token:
+        headers["Authorization"] = f"Discogs token={token}"
     try:
         resp = requests.get(url, headers=headers, timeout=15, allow_redirects=True)
         if resp.status_code == 200 and resp.content and len(resp.content) > 512:
@@ -872,7 +1549,6 @@ def fetch_lrclib(artist: str, title: str, album: str = "", duration_sec: float =
 
 
 def fetch_lyrics_ovh(artist: str, title: str) -> Optional[OnlineLyricsResult]:
-    """Fallback 1: Lyrics.ovh public REST API (plain lyrics, keyless)."""
     if not artist.strip() or not title.strip():
         return None
     url = f"https://api.lyrics.ovh/v1/{quote(artist.strip())}/{quote(title.strip())}"
@@ -902,7 +1578,6 @@ def fetch_lyrics_ovh(artist: str, title: str) -> Optional[OnlineLyricsResult]:
 
 
 def fetch_chartlyrics(artist: str, title: str) -> Optional[OnlineLyricsResult]:
-    """Fallback 2: ChartLyrics public XML API (plain lyrics, keyless)."""
     if not artist.strip() or not title.strip():
         return None
     url = "http://api.chartlyrics.com/apiv1.asmx/SearchLyricDirect"
@@ -945,7 +1620,6 @@ def fetch_lyrics_with_fallbacks(
     album: str = "",
     duration_sec: float = 0.0,
 ) -> Optional[OnlineLyricsResult]:
-    """Try LRCLIB first (synced + plain), then Lyrics.ovh, then ChartLyrics."""
     res = fetch_lrclib(artist=artist, title=title, album=album, duration_sec=duration_sec)
     if res and res.best_lyrics:
         return res
@@ -966,6 +1640,8 @@ def fetch_lyrics_with_fallbacks(
 # ---------------------------------------------------------------------------
 
 def render_track_table(group: AlbumGroup):
+    has_any_dr = any(t.dr_score is not None for t in group.tracks)
+
     table = Table(
         box=box.SIMPLE_HEAVY,
         show_header=True,
@@ -975,12 +1651,15 @@ def render_track_table(group: AlbumGroup):
     )
     table.add_column("#", style="dim", width=6, justify="right")
     table.add_column("File", ratio=3)
-    table.add_column("Ext", width=6, justify="center")
+    table.add_column("Ext", width=5, justify="center")
     table.add_column("Track Title", ratio=2)
-    table.add_column("Duration", width=9, justify="right", style="bright_white")
-    table.add_column("Bitrate", width=10, justify="right", style="cyan")
-    table.add_column("Sample Rate", width=12, justify="right", style="magenta")
-    table.add_column("Lyrics", width=7, justify="center")
+    table.add_column("Genre", width=14, style="yellow")
+    table.add_column("Time", width=6, justify="right", style="bright_white")
+    table.add_column("Bitrate", width=9, justify="right", style="cyan")
+    table.add_column("Format", width=12, justify="right", style="magenta")
+    if has_any_dr:
+        table.add_column("DR", width=5, justify="center")
+    table.add_column("Lyrics", width=6, justify="center")
     table.add_column("Art", width=4, justify="center")
 
     for idx, t in enumerate(group.tracks, start=1):
@@ -992,6 +1671,7 @@ def render_track_table(group: AlbumGroup):
         file_text = Text(rel_name, style=ext_style)
         ext_badge = Text(t.ext.lstrip(".").upper(), style=ext_style)
         title_text = Text(t.title or "[missing title]", style="white" if t.title else "dim red")
+        genre_text = Text(t.genre or "-", style="yellow" if t.genre else "dim")
 
         if t.has_lyrics:
             lyr_mark = Text("Sync", style="bold green") if t.lyrics_synced else Text("Plain", style="cyan")
@@ -1000,28 +1680,37 @@ def render_track_table(group: AlbumGroup):
 
         art_mark = Text("✓", style="bold green") if t.has_embedded_art else Text("✗", style="red")
 
-        table.add_row(
+        row: List[Any] = [
             num_label,
             file_text,
             ext_badge,
             title_text,
+            genre_text,
             format_duration_minutes(t.duration_sec),
             format_bitrate(t.bitrate_bps),
-            format_sample_rate(t.sample_rate),
-            lyr_mark,
-            art_mark,
-        )
+            format_audio_spec(t.bit_depth, t.sample_rate),
+        ]
+        if has_any_dr:
+            if t.dr_score is not None:
+                dr_style = "bold green" if t.dr_score >= 11 else ("yellow" if t.dr_score >= 8 else "bold red")
+                row.append(Text(f"DR{t.dr_score}", style=dr_style))
+            else:
+                row.append(Text("-", style="dim"))
+        row.extend([lyr_mark, art_mark])
+        table.add_row(*row)
 
     console.print(table)
 
 
 def render_main_screen(base_dir: Path, groups: List[AlbumGroup], show_all_files: bool):
     console.clear()
+    discogs_status = ("Discogs: Active", "bold green") if get_discogs_token() else ("Discogs: No Token", "dim yellow")
     header = Panel(
         Text.assemble(
             ("Working Directory (Locked): ", "bold white"),
             (str(base_dir), "bold bright_yellow"),
-            (f"   |   Albums/Collections: {len(groups)}", "dim white"),
+            (f"   |   Albums/Collections: {len(groups)}   |   ", "dim white"),
+            discogs_status,
         ),
         border_style="bright_blue",
         box=box.ROUNDED,
@@ -1036,6 +1725,7 @@ def render_main_screen(base_dir: Path, groups: List[AlbumGroup], show_all_files:
         art_text, art_style = grp.art_summary()
         total_min = format_duration_minutes(grp.total_duration_sec)
         folder_label = "./ (current dir)" if grp.is_loose_root else f"./{grp.folder.name}/"
+        conflicts = detect_group_conflicts(grp)
 
         line1 = Text.assemble(
             (f"[{idx}] ", "bold bright_white"),
@@ -1053,12 +1743,20 @@ def render_main_screen(base_dir: Path, groups: List[AlbumGroup], show_all_files:
             ("     Album Art: ", "bold white"),
             (art_text, art_style),
             ("   |   Options: ", "dim"),
-            (f"[{idx}] Manage / List Files / Tags, Art & Lyrics", "bright_yellow"),
+            (f"[{idx}] Manage / Tags, Genre, Art, Lyrics, FLAC/RG/DR", "bright_yellow"),
         )
 
         console.print(line1)
         console.print(line2)
         console.print(line3)
+
+        if conflicts:
+            console.print(
+                Text.assemble(
+                    ("     ⚠ Conflict: ", "bold red"),
+                    (f"{len(conflicts)} duplicate/mixed-format warning(s) — open [{idx}] to inspect", "yellow"),
+                )
+            )
 
         if show_all_files:
             render_track_table(grp)
@@ -1066,13 +1764,22 @@ def render_main_screen(base_dir: Path, groups: List[AlbumGroup], show_all_files:
 
 
 # ---------------------------------------------------------------------------
-# Artwork, Metadata & Lyrics Actions
+# Artwork, Metadata, Genre, Track, FLAC, ReplayGain, DR & Lyrics Actions
 # ---------------------------------------------------------------------------
 
-def apply_artwork_to_group(group: AlbumGroup, img_bytes: bytes, base_dir: Path):
+def apply_artwork_to_group(group: AlbumGroup, img_bytes: bytes, base_dir: Path, save_undo: bool = True):
     if not is_within_base(group.folder, base_dir):
         console.print("[bold red]Safety block: target folder is outside current directory.[/bold red]")
         return
+
+    if save_undo:
+        save_undo_snapshot(
+            base_dir,
+            description=f"Update Cover Art on '{group.display_album}'",
+            tracks=group.tracks,
+            include_art_bytes=True,
+            cover_folder=group.folder,
+        )
 
     mime, w, h = get_image_info(img_bytes)
     ext = ".png" if mime == "image/png" else ".jpg"
@@ -1099,11 +1806,18 @@ def apply_artwork_to_group(group: AlbumGroup, img_bytes: bytes, base_dir: Path):
     )
 
 
-def batch_download_lyrics_for_group(group: AlbumGroup, overwrite_existing: bool = False):
+def batch_download_lyrics_for_group(group: AlbumGroup, base_dir: Path, overwrite_existing: bool = False, save_undo: bool = True):
     targets = group.tracks if overwrite_existing else [t for t in group.tracks if not t.has_lyrics]
     if not targets:
         console.print("[green]All tracks already have lyrics.[/green]")
         return
+
+    if save_undo:
+        save_undo_snapshot(
+            base_dir,
+            description=f"Download Lyrics on '{group.display_album}'",
+            tracks=targets,
+        )
 
     saved_count = 0
     for tr in targets:
@@ -1121,7 +1835,7 @@ def batch_download_lyrics_for_group(group: AlbumGroup, overwrite_existing: bool 
                 album=album,
                 duration_sec=tr.duration_sec,
             )
-            time.sleep(0.25)
+            time.sleep(0.2)
 
         if res and res.best_lyrics:
             if write_track_metadata(tr.path, {}, lyrics_text=res.best_lyrics, save_lrc_sidecar=True):
@@ -1152,11 +1866,11 @@ def action_manage_lyrics(group: AlbumGroup, base_dir: Path):
         return
 
     if mode == "1":
-        batch_download_lyrics_for_group(group, overwrite_existing=False)
+        batch_download_lyrics_for_group(group, base_dir, overwrite_existing=False, save_undo=True)
         return
 
     if mode == "2":
-        batch_download_lyrics_for_group(group, overwrite_existing=True)
+        batch_download_lyrics_for_group(group, base_dir, overwrite_existing=True, save_undo=True)
         return
 
     raw_idx = Prompt.ask(f"Enter track number (1-{len(group.tracks)})").strip()
@@ -1193,11 +1907,11 @@ def action_manage_lyrics(group: AlbumGroup, base_dir: Path):
         if not text:
             console.print("[yellow]File is empty.[/yellow]")
             return
+        save_undo_snapshot(base_dir, description=f"Import Lyrics on '{tr.path.name}'", tracks=[tr])
         if write_track_metadata(tr.path, {}, lyrics_text=text, save_lrc_sidecar=True):
             console.print(f"[bold green]✓ Imported lyrics into {tr.path.name}.[/bold green]")
         return
 
-    # Mode 3: Multi-database search for a single track
     default_artist = (tr.artist or group.display_artist).replace("Unknown Artist", "").strip()
     default_title = (tr.title or tr.path.stem).strip()
     artist_q = Prompt.ask("Artist name", default=default_artist).strip()
@@ -1251,6 +1965,7 @@ def action_manage_lyrics(group: AlbumGroup, base_dir: Path):
         return
 
     chosen = candidates[int(sel) - 1]
+    save_undo_snapshot(base_dir, description=f"Save Lyrics on '{tr.path.name}'", tracks=[tr])
     if write_track_metadata(tr.path, {}, lyrics_text=chosen.best_lyrics, save_lrc_sidecar=True):
         console.print(f"[bold green]✓ Saved lyrics from {chosen.source} to {tr.path.name}.[/bold green]")
 
@@ -1262,7 +1977,7 @@ def select_online_release_interactive(default_query: str) -> Optional[OnlineRele
 
     results = search_all_databases(query)
     if not results:
-        console.print("[yellow]No matching releases found on MusicBrainz or iTunes.[/yellow]")
+        console.print("[yellow]No matching releases found on MusicBrainz, iTunes, or Discogs.[/yellow]")
         return None
 
     table = Table(box=box.SIMPLE_HEAVY, header_style="bold white")
@@ -1271,12 +1986,13 @@ def select_online_release_interactive(default_query: str) -> Optional[OnlineRele
     table.add_column("Artist", ratio=2, style="bold bright_green")
     table.add_column("Album Title", ratio=2, style="bold bright_cyan")
     table.add_column("Year", width=6)
-    table.add_column("Tracks", width=7, justify="right")
-    table.add_column("Info", width=14)
+    table.add_column("Genre", width=16, style="yellow")
+    table.add_column("Tracks", width=6, justify="right")
     table.add_column("Art", width=5, justify="center")
 
+    source_styles = {"MusicBrainz": "cyan", "iTunes": "magenta", "Discogs": "bold yellow"}
     for i, r in enumerate(results, start=1):
-        src_style = "cyan" if r.source == "MusicBrainz" else "magenta"
+        src_style = source_styles.get(r.source, "white")
         art_flag = "[green]Yes[/green]" if r.art_url else "[dim]No[/dim]"
         table.add_row(
             str(i),
@@ -1284,8 +2000,8 @@ def select_online_release_interactive(default_query: str) -> Optional[OnlineRele
             r.artist,
             r.album,
             r.year or "-",
+            r.genre or "-",
             str(r.track_count or "-"),
-            r.country_or_format,
             art_flag,
         )
 
@@ -1298,16 +2014,238 @@ def select_online_release_interactive(default_query: str) -> Optional[OnlineRele
         return None
 
     chosen = results[idx - 1]
-    with console.status(f"[cyan]Fetching full release tracklist & artwork info from {chosen.source}...[/cyan]"):
-        if chosen.source == "MusicBrainz":
-            chosen = fetch_musicbrainz_details(chosen)
-        else:
-            chosen = fetch_itunes_details(chosen)
+    with console.status(f"[cyan]Fetching full release tracklist, genre & artwork info from {chosen.source}...[/cyan]"):
+        chosen = fetch_release_details(chosen)
     return chosen
 
 
-def action_auto_complete_missing(group: AlbumGroup, base_dir: Path):
-    console.print("\n[bold cyan]--- Auto-Complete Missing Metadata, Album Art & Lyrics ---[/bold cyan]")
+def action_edit_genre(group: AlbumGroup, base_dir: Path):
+    console.print("\n[bold cyan]--- Edit / Fetch Genre Metadata ---[/bold cyan]")
+    console.print(f"  Current Genre: [yellow]{group.display_genre or 'Missing'}[/yellow]")
+    console.print("  [1] Enter Genre manually (or pick from quick presets)")
+    console.print("  [2] Fetch Genre from MusicBrainz / iTunes / Discogs online search")
+    console.print("  [3] Clear Genre tag from all tracks")
+    console.print("  [0] Cancel")
+
+    mode = Prompt.ask("Choose option", choices=["0", "1", "2", "3"], default="1")
+    if mode == "0":
+        return
+
+    if mode == "3":
+        if Confirm.ask("Remove Genre tag from all tracks in this album?", default=False):
+            save_undo_snapshot(base_dir, description=f"Clear Genre on '{group.display_album}'", tracks=group.tracks)
+            count = sum(1 for tr in group.tracks if write_track_metadata(tr.path, {"genre": ""}))
+            console.print(f"[bold green]✓ Cleared Genre on {count}/{len(group.tracks)} tracks.[/bold green]")
+        return
+
+    chosen_genre = ""
+    if mode == "1":
+        preset_line = "  Presets: " + ", ".join(f"[{i}] {g}" for i, g in enumerate(COMMON_GENRES, start=1))
+        console.print(f"[dim]{preset_line}[/dim]")
+        raw = Prompt.ask(
+            "Type Genre name (or preset number 1-12)",
+            default=group.display_genre or "",
+        ).strip()
+        if not raw:
+            return
+        if raw.isdigit() and 1 <= int(raw) <= len(COMMON_GENRES):
+            chosen_genre = COMMON_GENRES[int(raw) - 1]
+        else:
+            chosen_genre = raw
+    else:
+        default_q = f"{group.display_artist if group.display_artist != 'Unknown Artist' else ''} {group.display_album}".strip()
+        rel = select_online_release_interactive(default_q)
+        if not rel:
+            return
+        if not rel.genre:
+            console.print("[yellow]Selected release had no genre tag in the online database.[/yellow]")
+            return
+        chosen_genre = rel.genre
+        console.print(f"Found Genre: [bold yellow]{chosen_genre}[/bold yellow]")
+
+    only_missing = False
+    if any(t.genre.strip() for t in group.tracks) and any(not t.genre.strip() for t in group.tracks):
+        only_missing = Confirm.ask("Fill ONLY tracks missing a genre (keep existing track genres)?", default=False)
+
+    save_undo_snapshot(base_dir, description=f"Set Genre '{chosen_genre}' on '{group.display_album}'", tracks=group.tracks)
+    count = 0
+    for tr in group.tracks:
+        if only_missing and tr.genre.strip():
+            continue
+        if write_track_metadata(tr.path, {"genre": chosen_genre}):
+            count += 1
+
+    console.print(f"[bold green]✓ Applied Genre '{chosen_genre}' to {count}/{len(group.tracks)} tracks.[/bold green]")
+
+
+def action_edit_single_track(group: AlbumGroup, base_dir: Path):
+    """Per-Track Tag Editor (#7)."""
+    console.print("\n[bold cyan]--- Edit Individual Track Tags ---[/bold cyan]")
+    raw_idx = Prompt.ask(f"Enter track number (1-{len(group.tracks)})").strip()
+    if not raw_idx.isdigit() or not (1 <= int(raw_idx) <= len(group.tracks)):
+        console.print("[red]Invalid track number.[/red]")
+        return
+
+    tr = group.tracks[int(raw_idx) - 1]
+    console.print(f"Editing: [bold bright_cyan]{tr.path.name}[/bold bright_cyan]  [dim](type '-' to clear a field)[/dim]")
+
+    def _ask_field(label: str, current: str) -> Optional[str]:
+        val = Prompt.ask(label, default=current).strip()
+        if val == "-":
+            return ""
+        if val == current:
+            return None
+        return val
+
+    updates: Dict[str, Optional[str]] = {}
+    u_title = _ask_field("Title", tr.title)
+    if u_title is not None:
+        updates["title"] = u_title
+    u_artist = _ask_field("Artist", tr.artist)
+    if u_artist is not None:
+        updates["artist"] = u_artist
+    u_alb_artist = _ask_field("Album Artist", tr.album_artist)
+    if u_alb_artist is not None:
+        updates["album_artist"] = u_alb_artist
+    u_track = _ask_field("Track #", tr.track_num)
+    if u_track is not None:
+        updates["track_num"] = u_track
+    u_disc = _ask_field("Disc #", tr.disc_num)
+    if u_disc is not None:
+        updates["disc_num"] = u_disc
+    u_year = _ask_field("Year", tr.date)
+    if u_year is not None:
+        updates["date"] = u_year
+    u_genre = _ask_field("Genre", tr.genre)
+    if u_genre is not None:
+        updates["genre"] = u_genre
+
+    if not updates:
+        console.print("[dim]No changes made.[/dim]")
+        return
+
+    save_undo_snapshot(base_dir, description=f"Edit Track Tags on '{tr.path.name}'", tracks=[tr])
+    if write_track_metadata(tr.path, updates):
+        console.print(f"[bold green]✓ Updated tags on {tr.path.name}.[/bold green]")
+    else:
+        console.print(f"[bold red]Failed to update {tr.path.name}.[/bold red]")
+
+
+def action_verify_flac_integrity(group: AlbumGroup):
+    """FLAC Audio Stream & MD5 Checksum Verification (#1)."""
+    console.print("\n[bold cyan]--- FLAC Stream & MD5 Integrity Check (flac -t) ---[/bold cyan]")
+    flac_tracks = [t for t in group.tracks if t.ext == ".flac"]
+    if not flac_tracks:
+        console.print("[yellow]No .flac files in this album to verify.[/yellow]")
+        return
+
+    flac_bin = shutil.which("flac")
+    if not flac_bin:
+        console.print("[bold red]The 'flac' CLI tool is not installed on this system.[/bold red]")
+        console.print("Install it with: [bold bright_yellow]sudo apt update && sudo apt install -y flac[/bold bright_yellow]")
+        return
+
+    table = Table(box=box.SIMPLE_HEAVY, header_style="bold white")
+    table.add_column("#", width=5, justify="right")
+    table.add_column("File", ratio=3)
+    table.add_column("Internal MD5", width=16, justify="center")
+    table.add_column("Stream Status", ratio=2)
+
+    passed = 0
+    failed = 0
+    for idx, tr in enumerate(flac_tracks, start=1):
+        md5_state = "Unknown"
+        try:
+            f_obj = FLAC(str(tr.path))
+            md5_val = getattr(f_obj.info, "md5_signature", 0)
+            md5_state = "[green]Present[/green]" if md5_val else "[yellow]Unset (0)[/yellow]"
+        except Exception:
+            md5_state = "[red]Header Err[/red]"
+
+        with console.status(f"[cyan]Testing {tr.path.name}...[/cyan]"):
+            res = subprocess.run([flac_bin, "-t", "--silent", str(tr.path)], capture_output=True, text=True)
+
+        if res.returncode == 0:
+            status_cell = "[bold green]PASS (Bit-Perfect)[/bold green]"
+            passed += 1
+        else:
+            err_msg = (res.stderr or "Corrupt FLAC frame / MD5 mismatch").strip().splitlines()[-1]
+            status_cell = f"[bold red]FAIL: {err_msg}[/bold red]"
+            failed += 1
+
+        table.add_row(str(idx), tr.path.name, md5_state, status_cell)
+
+    console.print(table)
+    if failed == 0:
+        console.print(f"[bold green]✓ All {passed}/{len(flac_tracks)} FLAC files verified with zero errors.[/bold green]")
+    else:
+        console.print(f"[bold red]⚠ {failed} of {len(flac_tracks)} FLAC files failed verification![/bold red]")
+
+
+def action_apply_replaygain(group: AlbumGroup, base_dir: Path):
+    """Non-Destructive ReplayGain Loudness Tagging (#2)."""
+    console.print("\n[bold cyan]--- Apply Non-Destructive ReplayGain Loudness Tags ---[/bold cyan]")
+    rsgain_bin = shutil.which("rsgain")
+    metaflac_bin = shutil.which("metaflac")
+    all_flac = all(t.ext == ".flac" for t in group.tracks)
+
+    if not rsgain_bin and not (all_flac and metaflac_bin):
+        console.print("[bold red]Neither 'rsgain' nor 'metaflac' is installed on this server.[/bold red]")
+        console.print("Install rsgain (recommended for FLAC/MP3/M4A/Opus): [bold bright_yellow]sudo apt update && sudo apt install -y rsgain[/bold bright_yellow]")
+        return
+
+    save_undo_snapshot(base_dir, description=f"Apply ReplayGain Tags on '{group.display_album}'", tracks=group.tracks)
+    paths = [str(t.path) for t in group.tracks]
+
+    if rsgain_bin:
+        with console.status(f"[cyan]Calculating EBU R128 Album & Track ReplayGain via rsgain ({len(paths)} tracks)...[/cyan]"):
+            proc = subprocess.run([rsgain_bin, "custom", "-s", "i", *paths], capture_output=True, text=True)
+        if proc.returncode == 0:
+            console.print(f"[bold green]✓ Applied ReplayGain album & track tags to {len(paths)} files via rsgain.[/bold green]")
+        else:
+            err = (proc.stderr or proc.stdout or "Unknown error").strip()
+            console.print(f"[bold red]rsgain error:[/bold red] {err}")
+    elif metaflac_bin and all_flac:
+        with console.status(f"[cyan]Calculating ReplayGain via metaflac ({len(paths)} FLAC tracks)...[/cyan]"):
+            proc = subprocess.run([metaflac_bin, "--add-replay-gain", *paths], capture_output=True, text=True)
+        if proc.returncode == 0:
+            console.print(f"[bold green]✓ Applied ReplayGain tags to {len(paths)} FLAC files via metaflac.[/bold green]")
+        else:
+            err = (proc.stderr or "Unknown error").strip()
+            console.print(f"[bold red]metaflac error:[/bold red] {err}")
+
+
+def action_analyze_dynamic_range(group: AlbumGroup):
+    """Dynamic Range (DR Crest Factor) Analyzer (#8)."""
+    console.print("\n[bold cyan]--- Analyze Album & Track Dynamic Range (DR) ---[/bold cyan]")
+    if not shutil.which("ffmpeg") and not shutil.which("flac"):
+        console.print("[bold red]Install 'ffmpeg' or 'flac' to decode audio for DR analysis:[/bold red]")
+        console.print("  [bold bright_yellow]sudo apt update && sudo apt install -y ffmpeg[/bold bright_yellow]")
+        return
+
+    scores: List[int] = []
+    for tr in group.tracks:
+        with console.status(f"[cyan]Analyzing DR: {tr.path.name}...[/cyan]"):
+            dr = compute_track_dynamic_range(tr.path, tr.sample_rate)
+        if dr is not None:
+            DR_CACHE[str(tr.path.resolve())] = dr
+            scores.append(dr)
+            color = "green" if dr >= 11 else ("yellow" if dr >= 8 else "red")
+            console.print(f"  [{color}]DR{dr:<2}[/{color}]  {tr.path.name}")
+        else:
+            console.print(f"  [dim]N/A [/dim]  {tr.path.name}")
+
+    if scores:
+        avg_dr = int(round(sum(scores) / len(scores)))
+        console.print(f"\n[bold green]✓ Album Average Dynamic Range: DR{avg_dr}[/bold green] [dim](cached in table view)[/dim]")
+
+
+def run_auto_complete_for_group(
+    group: AlbumGroup,
+    base_dir: Path,
+    interactive: bool = True,
+) -> bool:
+    """Core auto-complete routine used by both single-album [1] and batch [B]."""
     default_q = f"{group.display_artist if group.display_artist != 'Unknown Artist' else ''} {group.display_album}".strip()
     results = search_all_databases(default_q)
 
@@ -1316,20 +2254,19 @@ def action_auto_complete_missing(group: AlbumGroup, base_dir: Path):
         exact_track_matches = [r for r in results if r.track_count == len(group.tracks)]
         candidate = exact_track_matches[0] if exact_track_matches else results[0]
         with console.status(f"[cyan]Fetching release details from {candidate.source}...[/cyan]"):
-            chosen = (
-                fetch_musicbrainz_details(candidate)
-                if candidate.source == "MusicBrainz"
-                else fetch_itunes_details(candidate)
-            )
+            chosen = fetch_release_details(candidate)
         console.print(
-            f"Best match found: [bold green]{chosen.artist}[/bold green] — "
-            f"[bold cyan]{chosen.album}[/bold cyan] ({chosen.year or 'N/A'}) via {chosen.source}"
+            f"Best match for [bold]{group.folder.name}[/bold]: [bold green]{chosen.artist}[/bold green] — "
+            f"[bold cyan]{chosen.album}[/bold cyan] ({chosen.year or 'N/A'}"
+            f"{f', {chosen.genre}' if chosen.genre else ''}) via {chosen.source}"
         )
-        if not Confirm.ask("Apply missing metadata, cover art & lyrics using this match?", default=True):
-            chosen = select_online_release_interactive(default_q)
+        if interactive:
+            if not Confirm.ask("Apply missing metadata, genre, cover art & lyrics using this match?", default=True):
+                chosen = select_online_release_interactive(default_q)
     else:
-        console.print("[yellow]No automatic release match found on MusicBrainz/iTunes.[/yellow]")
-        chosen = select_online_release_interactive(default_q)
+        console.print(f"[yellow]No automatic release match found for '{group.folder.name}'.[/yellow]")
+        if interactive:
+            chosen = select_online_release_interactive(default_q)
 
     if chosen:
         updated_files = 0
@@ -1367,21 +2304,91 @@ def action_auto_complete_missing(group: AlbumGroup, base_dir: Path):
             with console.status("[cyan]Downloading high-resolution cover art...[/cyan]"):
                 img = download_artwork(chosen.art_url)
             if img:
-                apply_artwork_to_group(group, img, base_dir)
+                apply_artwork_to_group(group, img, base_dir, save_undo=False)
             else:
                 console.print("[yellow]Could not download artwork from this release.[/yellow]")
 
-    # Refresh track tags so newly populated artist/title tags feed into lyrics lookup
     refreshed = scan_base_dir(base_dir)
     current = next((g for g in refreshed if g.key == group.key), group)
     if any(not t.has_lyrics for t in current.tracks):
-        console.print("\n[cyan]Checking LRCLIB -> Lyrics.ovh -> ChartLyrics for missing lyrics...[/cyan]")
-        batch_download_lyrics_for_group(current, overwrite_existing=False)
+        console.print("[cyan]Checking LRCLIB -> Lyrics.ovh -> ChartLyrics for missing lyrics...[/cyan]")
+        batch_download_lyrics_for_group(current, base_dir, overwrite_existing=False, save_undo=False)
+
+    return True
+
+
+def action_auto_complete_missing(group: AlbumGroup, base_dir: Path):
+    console.print("\n[bold cyan]--- Auto-Complete Missing Metadata, Genre, Album Art & Lyrics ---[/bold cyan]")
+    save_undo_snapshot(
+        base_dir,
+        description=f"Auto-Complete Missing on '{group.display_album}'",
+        tracks=group.tracks,
+        include_art_bytes=True,
+        cover_folder=group.folder,
+    )
+    run_auto_complete_for_group(group, base_dir, interactive=True)
+
+
+def action_batch_auto_complete_all(base_dir: Path):
+    """Batch Auto-Complete Across All Subfolders (#5)."""
+    console.print("\n[bold cyan]--- Batch Auto-Complete Across All Albums in Directory ---[/bold cyan]")
+    groups = scan_base_dir(base_dir)
+    if not groups:
+        console.print("[yellow]No albums found in current directory.[/yellow]")
+        return
+
+    incomplete: List[AlbumGroup] = []
+    for g in groups:
+        missing_tags = any(
+            not (t.artist or t.album_artist).strip()
+            or not t.album.strip()
+            or not t.title.strip()
+            or not t.track_num.strip()
+            or not t.date.strip()
+            or not t.genre.strip()
+            for t in g.tracks
+        )
+        missing_art = (not g.cover_file) or any(not t.has_embedded_art for t in g.tracks)
+        missing_lyr = any(not t.has_lyrics for t in g.tracks)
+        if missing_tags or missing_art or missing_lyr:
+            incomplete.append(g)
+
+    if not incomplete:
+        console.print("[bold green]✓ Every album in this directory already has complete tags, cover art, and lyrics![/bold green]")
+        return
+
+    console.print(f"Found [bold yellow]{len(incomplete)}/{len(groups)}[/bold yellow] albums with missing tags, genre, art, or lyrics:")
+    for i, g in enumerate(incomplete, start=1):
+        console.print(f"  {i}. [bold bright_cyan]{g.display_album}[/bold bright_cyan] — {g.display_artist}")
+
+    console.print("\nChoose batch mode:")
+    console.print("  [1] Unattended Automatic (apply top match per album, fill ONLY missing fields)")
+    console.print("  [2] Interactive Confirmation (confirm each album before applying)")
+    console.print("  [0] Cancel")
+    mode = Prompt.ask("Select mode", choices=["0", "1", "2"], default="1")
+    if mode == "0":
+        return
+
+    all_tracks = [t for g in incomplete for t in g.tracks]
+    save_undo_snapshot(
+        base_dir,
+        description=f"Batch Auto-Complete ({len(incomplete)} albums)",
+        tracks=all_tracks,
+        include_art_bytes=True,
+    )
+
+    interactive = mode == "2"
+    for idx, g in enumerate(incomplete, start=1):
+        console.print(f"\n[bold white]=== [{idx}/{len(incomplete)}] {g.folder.name} ===[/bold white]")
+        run_auto_complete_for_group(g, base_dir, interactive=interactive)
+        time.sleep(0.4)
+
+    console.print(f"\n[bold green]✓ Batch auto-complete finished across {len(incomplete)} albums.[/bold green]")
 
 
 def action_change_album_art(group: AlbumGroup, base_dir: Path):
     console.print("\n[bold cyan]--- Update Album Art (Embed + Save cover.jpg) ---[/bold cyan]")
-    console.print("  [1] Search online databases (MusicBrainz Cover Art Archive & iTunes)")
+    console.print("  [1] Search online databases (MusicBrainz, iTunes & Discogs)")
     console.print("  [2] Enter local image path or direct image URL manually")
     console.print("  [0] Cancel")
     mode = Prompt.ask("Choose option", choices=["0", "1", "2"], default="1")
@@ -1416,13 +2423,13 @@ def action_change_album_art(group: AlbumGroup, base_dir: Path):
         console.print("[bold red]Failed to load valid image data.[/bold red]")
         return
 
-    apply_artwork_to_group(group, img_bytes, base_dir)
+    apply_artwork_to_group(group, img_bytes, base_dir, save_undo=True)
 
 
 def action_edit_artist_album(group: AlbumGroup, base_dir: Path):
-    console.print("\n[bold cyan]--- Edit Artist / Album Title & Metadata ---[/bold cyan]")
-    console.print("  [1] Type Artist / Album Title / Year manually")
-    console.print("  [2] Search online database (MusicBrainz & iTunes) and select from list")
+    console.print("\n[bold cyan]--- Edit Artist / Album Title / Year / Genre ---[/bold cyan]")
+    console.print("  [1] Type Artist / Album Title / Year / Genre manually")
+    console.print("  [2] Search online database (MusicBrainz, iTunes & Discogs) and select from list")
     console.print("  [0] Cancel")
     mode = Prompt.ask("Choose option", choices=["0", "1", "2"], default="2")
 
@@ -1445,6 +2452,7 @@ def action_edit_artist_album(group: AlbumGroup, base_dir: Path):
         if new_genre:
             updates["genre"] = new_genre
 
+        save_undo_snapshot(base_dir, description=f"Edit Album Metadata on '{group.display_album}'", tracks=group.tracks)
         count = sum(1 for tr in group.tracks if write_track_metadata(tr.path, updates))
         console.print(f"[bold green]✓ Updated metadata on {count}/{len(group.tracks)} files.[/bold green]")
         return
@@ -1460,6 +2468,14 @@ def action_edit_artist_album(group: AlbumGroup, base_dir: Path):
             f"Release has {len(chosen.tracks)} tracks matching your file count. Also apply track titles & numbers?",
             default=True,
         )
+
+    save_undo_snapshot(
+        base_dir,
+        description=f"Apply '{chosen.artist} — {chosen.album}' via {chosen.source}",
+        tracks=group.tracks,
+        include_art_bytes=True,
+        cover_folder=group.folder,
+    )
 
     count = 0
     for idx, tr in enumerate(group.tracks, start=1):
@@ -1493,7 +2509,7 @@ def action_edit_artist_album(group: AlbumGroup, base_dir: Path):
         with console.status("[cyan]Downloading cover art...[/cyan]"):
             img = download_artwork(chosen.art_url)
         if img:
-            apply_artwork_to_group(group, img, base_dir)
+            apply_artwork_to_group(group, img, base_dir, save_undo=False)
 
 
 def action_explicit_rename_files(group: AlbumGroup, base_dir: Path):
@@ -1524,7 +2540,7 @@ def action_explicit_rename_files(group: AlbumGroup, base_dir: Path):
         console.print("[yellow]Rename cancelled — original filenames untouched.[/yellow]")
         return
 
-    renamed = 0
+    actual_renames: List[Tuple[Path, Path]] = []
     for old_p, new_p in plan:
         if not is_within_base(old_p, base_dir) or not is_within_base(new_p, base_dir):
             continue
@@ -1538,9 +2554,16 @@ def action_explicit_rename_files(group: AlbumGroup, base_dir: Path):
                 old_lrc.rename(new_p.with_suffix(".lrc"))
             except OSError:
                 pass
-        renamed += 1
+        actual_renames.append((old_p, new_p))
 
-    console.print(f"[bold green]✓ Renamed {renamed} files.[/bold green]")
+    if actual_renames:
+        save_undo_snapshot(
+            base_dir,
+            description=f"Rename {len(actual_renames)} files in '{group.display_album}'",
+            rename_pairs=actual_renames,
+        )
+
+    console.print(f"[bold green]✓ Renamed {len(actual_renames)} files.[/bold green]")
 
 
 # ---------------------------------------------------------------------------
@@ -1612,6 +2635,7 @@ def action_group_into_collection(base_dir: Path):
         return
     album_artist = Prompt.ask("Unified Artist / Album Artist", default="Various Artists").strip()
     year = Prompt.ask("Year (optional)", default="").strip()
+    genre = Prompt.ask("Genre (optional)", default="").strip()
 
     console.print("\nHow should Disc & Track numbers be assigned?")
     console.print("  [1] Multi-disc album (each selected folder/batch = Disc 1, Disc 2, ...)")
@@ -1699,6 +2723,8 @@ def action_group_into_collection(base_dir: Path):
             updates["artist"] = album_artist
         if year:
             updates["date"] = year
+        if genre:
+            updates["genre"] = genre
 
         write_track_metadata(dest_path, updates, cover_bytes=existing_cover_bytes)
         moved_count += 1
@@ -1735,34 +2761,48 @@ def manage_album_menu(group: AlbumGroup, base_dir: Path):
 
         console.clear()
         art_text, art_style = group.art_summary()
+        conflicts = detect_group_conflicts(group)
+
+        panel_parts: List[Any] = [
+            ("Album: ", "bold white"),
+            (group.display_album, "bold bright_cyan"),
+            ("\nArtist: ", "bold white"),
+            (group.display_artist, "bold bright_green"),
+            ("\nMetadata: ", "bold white"),
+            (group.metadata_summary(), "white"),
+            ("\nAlbum Art: ", "bold white"),
+            (art_text, art_style),
+            ("\nTotal Duration: ", "bold white"),
+            (f"{format_duration_minutes(group.total_duration_sec)} min ({len(group.tracks)} tracks)", "bright_white"),
+        ]
+        if conflicts:
+            panel_parts.append(("\n⚠ Conflicts:\n  • " + "\n  • ".join(conflicts), "bold red"))
+
         info_panel = Panel(
-            Text.assemble(
-                ("Album: ", "bold white"),
-                (group.display_album, "bold bright_cyan"),
-                ("\nArtist: ", "bold white"),
-                (group.display_artist, "bold bright_green"),
-                ("\nMetadata: ", "bold white"),
-                (group.metadata_summary(), "white"),
-                ("\nAlbum Art: ", "bold white"),
-                (art_text, art_style),
-                ("\nTotal Duration: ", "bold white"),
-                (f"{format_duration_minutes(group.total_duration_sec)} min ({len(group.tracks)} tracks)", "bright_white"),
-            ),
+            Text.assemble(*panel_parts),
             title=f"[bold yellow]{group.folder.name}[/bold yellow]",
-            border_style="cyan",
+            border_style="red" if conflicts else "cyan",
         )
         console.print(info_panel)
         render_track_table(group)
 
+        undo_info = get_undo_summary(base_dir)
         console.print("[bold white]Actions:[/bold white]")
-        console.print("  [bold cyan][1][/bold cyan] Auto-complete anything that is missing (Tags + Cover Art + Lyrics)")
-        console.print("  [bold cyan][2][/bold cyan] Change / Fetch Album Art (Online Search or Manual Path/URL)")
-        console.print("  [bold cyan][3][/bold cyan] Edit Artist / Album Title (Manual Entry or Online Database Search)")
-        console.print("  [bold cyan][4][/bold cyan] Fetch / Import / View Lyrics (LRCLIB + Lyrics.ovh + ChartLyrics)")
-        console.print("  [bold cyan][5][/bold cyan] Explicitly Rename Files on Disk (Preview First)")
-        console.print("  [bold cyan][0][/bold cyan] Back to Main Screen")
+        console.print("  [bold cyan][1][/bold cyan]  Auto-complete anything missing (Tags + Genre + Cover Art + Lyrics)")
+        console.print("  [bold cyan][2][/bold cyan]  Change / Fetch Album Art (MusicBrainz, iTunes, Discogs or Path/URL)")
+        console.print("  [bold cyan][3][/bold cyan]  Edit Artist / Album Title / Year / Genre (Manual or Online Search)")
+        console.print("  [bold cyan][4][/bold cyan]  Edit / Fetch Genre Only (Presets, Custom Input, or Online Lookup)")
+        console.print("  [bold cyan][5][/bold cyan]  Edit Individual Track Tags (Title, Artist, Track#, Disc#, Year, Genre)")
+        console.print("  [bold cyan][6][/bold cyan]  Fetch / Import / View Lyrics (LRCLIB + Lyrics.ovh + ChartLyrics)")
+        console.print("  [bold cyan][7][/bold cyan]  Verify FLAC Integrity (flac -t + Internal MD5 Check)")
+        console.print("  [bold cyan][8][/bold cyan]  Apply ReplayGain Loudness Tags (rsgain / metaflac)")
+        console.print("  [bold cyan][9][/bold cyan]  Analyze Dynamic Range (DR Crest Factor)")
+        console.print("  [bold cyan][10][/bold cyan] Explicitly Rename Files on Disk (Preview First)")
+        if undo_info:
+            console.print(f"  [bold yellow][U][/bold yellow]  Undo Last Change ({undo_info[0]})")
+        console.print("  [bold cyan][0][/bold cyan]  Back to Main Screen")
 
-        choice = Prompt.ask("Select action", choices=["0", "1", "2", "3", "4", "5"], default="0")
+        choice = Prompt.ask("Select action", default="0").strip().lower()
         if choice == "0":
             return
         elif choice == "1":
@@ -1775,10 +2815,28 @@ def manage_album_menu(group: AlbumGroup, base_dir: Path):
             action_edit_artist_album(group, base_dir)
             Prompt.ask("\nPress Enter to continue")
         elif choice == "4":
-            action_manage_lyrics(group, base_dir)
+            action_edit_genre(group, base_dir)
             Prompt.ask("\nPress Enter to continue")
         elif choice == "5":
+            action_edit_single_track(group, base_dir)
+            Prompt.ask("\nPress Enter to continue")
+        elif choice == "6":
+            action_manage_lyrics(group, base_dir)
+            Prompt.ask("\nPress Enter to continue")
+        elif choice == "7":
+            action_verify_flac_integrity(group)
+            Prompt.ask("\nPress Enter to continue")
+        elif choice == "8":
+            action_apply_replaygain(group, base_dir)
+            Prompt.ask("\nPress Enter to continue")
+        elif choice == "9":
+            action_analyze_dynamic_range(group)
+            Prompt.ask("\nPress Enter to continue")
+        elif choice == "10":
             action_explicit_rename_files(group, base_dir)
+            Prompt.ask("\nPress Enter to continue")
+        elif choice == "u" and undo_info:
+            action_perform_undo(base_dir)
             Prompt.ask("\nPress Enter to continue")
 
 
@@ -1793,12 +2851,16 @@ def main():
     while True:
         groups = scan_base_dir(base_dir)
         render_main_screen(base_dir, groups, show_all_files)
+        undo_info = get_undo_summary(base_dir)
 
         console.print("[bold white]Main Commands:[/bold white]")
         if groups:
-            console.print(f"  [bold bright_yellow][1-{len(groups)}][/bold bright_yellow] Open album (list files, auto-complete missing, edit art/artist/title/lyrics)")
-        console.print(f"  [bold bright_yellow][L][/bold bright_yellow]   {'Hide' if show_all_files else 'List'} all track files inline (colored by extension + duration, bitrate, sample rate, lyrics)")
+            console.print(f"  [bold bright_yellow][1-{len(groups)}][/bold bright_yellow] Open album (tags, genre, track editor, art, lyrics, FLAC/RG/DR, rename)")
+            console.print("  [bold bright_yellow][B][/bold bright_yellow]   Batch auto-complete missing tags, genres, art & lyrics across ALL albums")
+        console.print(f"  [bold bright_yellow][L][/bold bright_yellow]   {'Hide' if show_all_files else 'List'} all track files inline (bit depth, sample rate, bitrate, genre, lyrics, DR)")
         console.print("  [bold bright_yellow][G][/bold bright_yellow]   Group / merge multiple tracks or folders into one album/collection")
+        if undo_info:
+            console.print(f"  [bold bright_yellow][U][/bold bright_yellow]   Undo last change ({undo_info[0]})")
         console.print("  [bold bright_yellow][R][/bold bright_yellow]   Rescan current directory")
         console.print("  [bold bright_yellow][Q][/bold bright_yellow]   Quit")
 
@@ -1810,8 +2872,14 @@ def main():
             continue
         elif cmd == "l":
             show_all_files = not show_all_files
+        elif cmd == "b" and groups:
+            action_batch_auto_complete_all(base_dir)
+            Prompt.ask("\nPress Enter to continue")
         elif cmd == "g":
             action_group_into_collection(base_dir)
+            Prompt.ask("\nPress Enter to continue")
+        elif cmd == "u" and undo_info:
+            action_perform_undo(base_dir)
             Prompt.ask("\nPress Enter to continue")
         elif cmd.isdigit():
             idx = int(cmd)
