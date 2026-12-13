@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/albumz-logo.png" alt="albumz retro pixel logo" width="320">
+</p>
+
 # albumz
 
 A terminal-based music library manager written in Python with a [Rich](https://github.com/Textualize/rich) TUI. Inspect, tag, fetch cover art, embed synced lyrics, verify lossless audio integrity, analyze dynamic range, and organize multi-disc albums directly from your terminal.
@@ -10,6 +14,9 @@ A terminal-based music library manager written in Python with a [Rich](https://g
 * **Multi-Database Metadata & Artwork Lookup:** Searches **MusicBrainz**, **iTunes**, and **Discogs** simultaneously to populate artist, album, release year, genre/style, tracklists, disc numbers, and high-resolution cover art (`cover.jpg` / `cover.png` + embedded tags).
 * **Multi-Source Synced & Plain Lyrics:** Automatically fetches time-synced `.lrc` lyrics and plain lyrics from **LRCLIB**, with automatic fallbacks to **Lyrics.ovh** and **ChartLyrics**. Saves both embedded lyrics tags and `.lrc` sidecar files.
 * **Batch Auto-Complete (`[B]`):** Scans all album subfolders in the working directory and fills missing tags, genres, cover art, and lyrics in either unattended automatic mode or interactive confirmation mode.
+* **Checklist Batch Editing (`[C]`):** Select individual albums interactively, then batch-edit genres, cover art, lyrics, ReplayGain, FLAC integrity, Dynamic Range, and filenames.
+* **Collection Sorting (`[S]`):** Sorts the main album view by folder name, track count, artist, album title, year, duration, or amount of missing metadata.
+* **In-App Discogs Configuration (`[D]`):** Validates and securely stores a Discogs Personal Access Token, tests the current token, or removes saved credentials.
 * **Audio Integrity & Mastering Analysis:**
   * **FLAC Verification (`flac -t`):** Tests every `.flac` stream for frame corruption and checks internal PCM MD5 signatures.
   * **Non-Destructive ReplayGain (`rsgain` / `metaflac`):** Calculates and writes EBU R128 `REPLAYGAIN_ALBUM_GAIN` and `REPLAYGAIN_TRACK_GAIN` tags without altering audio samples.
@@ -110,7 +117,9 @@ Replace `~/.bashrc` with `~/.zshrc` in the commands above and run `source ~/.zsh
 
 ## Optional: Discogs API Setup (Free)
 
-MusicBrainz, iTunes, LRCLIB, Lyrics.ovh, and ChartLyrics work out of the box with no configuration. To enable **Discogs** search (useful for physical CD/vinyl pressings, catalog numbers, and granular genre/style tags):
+MusicBrainz, iTunes, LRCLIB, Lyrics.ovh, and ChartLyrics work out of the box with no configuration. To enable **Discogs** search (useful for physical CD/vinyl pressings, catalog numbers, and granular genre/style tags), press **`D`** in the main menu and enter the token through the in-app configuration screen.
+
+The in-app screen validates the token, tests the current credentials, and stores it with owner-only permissions at `~/.config/albumz/discogs_token`. You can also configure it manually:
 
 1. Log in to a free account at [discogs.com](https://www.discogs.com).
 2. Navigate to **Settings → Developers** (`https://www.discogs.com/settings/developers`).
@@ -122,7 +131,7 @@ echo 'export DISCOGS_TOKEN="your_40_character_discogs_token_here"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-*(Alternatively, you can paste the token into `DISCOGS_TOKEN = ""` near the top of `album_mgr.py`.)*
+You can also export `DISCOGS_TOKEN` in your shell or paste the token into `DISCOGS_TOKEN = ""` near the top of `album_mgr.py`.
 
 ---
 
@@ -145,12 +154,51 @@ albumz /path/to/music/folder
 | Key | Action |
 | :--- | :--- |
 | **`1–N`** | Open the selected album's management menu |
-| **`B`** | Batch auto-complete missing tags, genres, cover art, and lyrics across all albums |
+| **`B`** | Batch auto-complete missing tags, genres, cover art, and lyrics across all albums or a checklist-filtered selection |
+| **`C`** | Open the interactive album checklist and apply a batch action to selected albums |
+| **`S`** | Sort the album/collection view |
 | **`L`** | Toggle inline track file tables (shows bit depth, sample rate, bitrate, genre, lyrics, DR) |
 | **`G`** | Group/merge multiple tracks or folders into a single album or multi-disc collection |
+| **`D`** | Configure, test, or remove the Discogs API token |
 | **`U`** | Undo the last metadata, cover art, lyrics, ReplayGain, or rename operation |
 | **`R`** | Rescan the current directory |
 | **`Q`** | Quit |
+
+### Checklist Batch Editing (`C`)
+
+Move through the list with **Up/Down**, check or uncheck an album with **Space**, and confirm with **Enter**. **A**, **N**, and **I** select all, none, or invert the selection. Press `/` to toggle multiple albums by number or range.
+
+The checklist can apply these actions to every selected album:
+
+| Action | Result |
+| :--- | :--- |
+| **Auto-complete** | Fill missing tags, genre, cover art, and lyrics |
+| **Set genre** | Apply a preset or custom genre, optionally only to tracks with missing genres |
+| **Cover art** | Search online releases and embed/download cover art for each selected album |
+| **Lyrics** | Download missing lyrics or overwrite existing lyrics |
+| **ReplayGain** | Apply loudness tags to selected albums |
+| **FLAC integrity** | Test FLAC streams and MD5 signatures |
+| **Dynamic Range** | Analyze track and album DR scores |
+| **Rename** | Preview and rename files using `01 - Title.ext` or `Disc-Track - Title.ext` |
+
+In non-interactive terminals, the checklist falls back to a number/range prompt such as `1,3,5-8`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI[Terminal UI / Rich] --> Scanner[Library Scanner]
+    Scanner --> Groups[Album Groups]
+    Groups --> Menu[Album / Batch Actions]
+    Menu --> Tags[Mutagen Metadata]
+    Menu --> Art[Cover Art]
+    Menu --> Lyrics[LRCLIB / Lyrics.ovh / ChartLyrics]
+    Menu --> Analysis[FLAC / ReplayGain / DR]
+    Menu --> Undo[.albumz-undo.json]
+    Menu --> Databases[MusicBrainz / iTunes / Discogs]
+```
 
 ### Album Management Menu
 
