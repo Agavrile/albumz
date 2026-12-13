@@ -93,7 +93,8 @@ SUPPORTED_EXTS = {
     ".aif",
 }
 
-USER_AGENT = "AlbumzManager/2.3 (https://andreos.org)"
+USER_AGENT = "AlbumzManager/2.4 (https://andreos.org)"
+HTTP_TIMEOUT = (5, 8)  # (connect_timeout, read_timeout)
 
 IGNORED_MB_TAGS = {
     "seen live",
@@ -190,7 +191,7 @@ def verify_discogs_token(token: str) -> Tuple[bool, str]:
         "Authorization": f"Discogs token={token.strip()}",
     }
     try:
-        resp = requests.get("https://api.discogs.com/oauth/identity", headers=headers, timeout=10)
+        resp = requests.get("https://api.discogs.com/oauth/identity", headers=headers, timeout=HTTP_TIMEOUT)
         if resp.status_code == 200:
             username = resp.json().get("username", "authenticated")
             return (True, username)
@@ -1505,7 +1506,6 @@ def _render_checklist_panel(
 ) -> Panel:
     selected_count = sum(1 for c in checked if c)
     term_height = max(18, console.size.height)
-    # Reserve 14 lines for panel borders, subtitle, header, overflow notices, and footer
     max_visible = max(5, term_height - 14)
 
     start = 0
@@ -1765,7 +1765,7 @@ def search_musicbrainz(query: str, limit: int = 5) -> List[OnlineRelease]:
     params = {"query": query, "fmt": "json", "limit": limit}
     headers = {"User-Agent": USER_AGENT}
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=10)
+        resp = requests.get(url, params=params, headers=headers, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
     except Exception:
@@ -1834,7 +1834,7 @@ def fetch_musicbrainz_details(rel: OnlineRelease) -> OnlineRelease:
     params = {"inc": "recordings+artist-credits+genres+tags+release-groups", "fmt": "json"}
     headers = {"User-Agent": USER_AGENT}
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=10)
+        resp = requests.get(url, params=params, headers=headers, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
     except Exception:
@@ -1873,7 +1873,7 @@ def search_itunes(query: str, limit: int = 5) -> List[OnlineRelease]:
     url = "https://itunes.apple.com/search"
     params = {"term": query, "entity": "album", "limit": limit}
     try:
-        resp = requests.get(url, params=params, timeout=10)
+        resp = requests.get(url, params=params, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
     except Exception:
@@ -1903,7 +1903,7 @@ def fetch_itunes_details(rel: OnlineRelease) -> OnlineRelease:
     url = "https://itunes.apple.com/lookup"
     params = {"id": rel.release_id, "entity": "song"}
     try:
-        resp = requests.get(url, params=params, timeout=10)
+        resp = requests.get(url, params=params, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
     except Exception:
@@ -1942,7 +1942,7 @@ def search_discogs(query: str, limit: int = 5) -> List[OnlineRelease]:
         "Authorization": f"Discogs token={token}",
     }
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=10)
+        resp = requests.get(url, params=params, headers=headers, timeout=HTTP_TIMEOUT)
         if resp.status_code == 401:
             if not DISCOGS_AUTH_WARNED:
                 console.print("[bold red]⚠ Discogs API returned 401 Unauthorized — check your token with [D].[/bold red]")
@@ -2005,7 +2005,7 @@ def fetch_discogs_details(rel: OnlineRelease) -> OnlineRelease:
         "Authorization": f"Discogs token={token}",
     }
     try:
-        resp = requests.get(url, headers=headers, timeout=10)
+        resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
         if resp.status_code == 401:
             if not DISCOGS_AUTH_WARNED:
                 console.print("[bold red]⚠ Discogs API returned 401 Unauthorized — check your token with [D].[/bold red]")
@@ -2132,7 +2132,7 @@ def download_artwork(url: str) -> Optional[bytes]:
     if "discogs.com" in url and token:
         headers["Authorization"] = f"Discogs token={token}"
     try:
-        resp = requests.get(url, headers=headers, timeout=15, allow_redirects=True)
+        resp = requests.get(url, headers=headers, timeout=(5, 12), allow_redirects=True)
         if resp.status_code == 200 and resp.content and len(resp.content) > 512:
             ctype = resp.headers.get("Content-Type", "")
             if "image" in ctype or resp.content[:2] == b"\xff\xd8" or resp.content[:8] == b"\x89PNG\r\n\x1a\n":
@@ -2168,7 +2168,7 @@ def search_lrclib_candidates(query: str = "", artist: str = "", title: str = "")
         return []
 
     try:
-        resp = requests.get("https://lrclib.net/api/search", params=params, headers=headers, timeout=10)
+        resp = requests.get("https://lrclib.net/api/search", params=params, headers=headers, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
         return [_parse_lrclib_item(item) for item in data if isinstance(item, dict)]
@@ -2188,7 +2188,7 @@ def fetch_lrclib(artist: str, title: str, album: str = "", duration_sec: float =
         params["duration"] = int(round(duration_sec))
 
     try:
-        resp = requests.get("https://lrclib.net/api/get", params=params, headers=headers, timeout=10)
+        resp = requests.get("https://lrclib.net/api/get", params=params, headers=headers, timeout=HTTP_TIMEOUT)
         if resp.status_code == 200:
             parsed = _parse_lrclib_item(resp.json())
             if parsed.best_lyrics:
@@ -2214,7 +2214,7 @@ def fetch_lyrics_ovh(artist: str, title: str) -> Optional[OnlineLyricsResult]:
     url = f"https://api.lyrics.ovh/v1/{quote(artist.strip())}/{quote(title.strip())}"
     headers = {"User-Agent": USER_AGENT}
     try:
-        resp = requests.get(url, headers=headers, timeout=8)
+        resp = requests.get(url, headers=headers, timeout=(4, 6))
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -2244,7 +2244,7 @@ def fetch_chartlyrics(artist: str, title: str) -> Optional[OnlineLyricsResult]:
     params = {"artist": artist.strip(), "song": title.strip()}
     headers = {"User-Agent": USER_AGENT}
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=7)
+        resp = requests.get(url, params=params, headers=headers, timeout=(4, 6))
         if resp.status_code != 200 or not resp.text:
             return None
         root = ET.fromstring(resp.text)
@@ -2501,12 +2501,18 @@ def apply_artwork_to_group(
 
     cover_path.write_bytes(img_bytes)
 
+    def _embed_one(tr: TrackInfo) -> bool:
+        existing = extract_embedded_art_bytes(tr.path)
+        if existing == img_bytes:
+            return True
+        return write_track_metadata(tr.path, {}, cover_bytes=img_bytes)
+
     ok_count = 0
     if progress is not None and sub_task_id is not None:
         progress.reset(sub_task_id, total=len(group.tracks), description=f"Embedding {cover_path.name}...")
         for tr in group.tracks:
             progress.update(sub_task_id, description=f"Embed {cover_path.name}: {_short(tr.path.name, 26)}")
-            if write_track_metadata(tr.path, {}, cover_bytes=img_bytes):
+            if _embed_one(tr):
                 ok_count += 1
             progress.advance(sub_task_id)
     else:
@@ -2514,7 +2520,7 @@ def apply_artwork_to_group(
             task = local_prog.add_task(f"Embedding {cover_path.name}...", total=len(group.tracks))
             for tr in group.tracks:
                 local_prog.update(task, description=f"Embed {cover_path.name}: {_short(tr.path.name, 26)}")
-                if write_track_metadata(tr.path, {}, cover_bytes=img_bytes):
+                if _embed_one(tr):
                     ok_count += 1
                 local_prog.advance(task)
 
@@ -2573,7 +2579,7 @@ def batch_download_lyrics_for_group(
                 sub_task_id=sub_task_id,
                 step_prefix=prefix,
             )
-            time.sleep(0.2)
+            time.sleep(0.15)
 
             if res and res.best_lyrics:
                 if progress is not None and sub_task_id is not None:
@@ -3002,6 +3008,7 @@ def run_auto_complete_for_group(
 ) -> str:
     """
     Core auto-complete routine used by single-album [1], batch [B], and checklist [C].
+    When interactive=True, never runs a competing Live progress bar across Prompt.ask().
     Returns 'applied' or 'skipped'.
     """
     default_q = f"{group.display_artist if group.display_artist != 'Unknown Artist' else ''} {group.display_album}".strip()
@@ -3031,124 +3038,117 @@ def run_auto_complete_for_group(
             f"{f', {chosen.genre}' if chosen.genre else ''}) via {chosen.source}"
         )
         if interactive:
-            if progress is not None:
-                progress.stop()
-            try:
-                ans = Prompt.ask(
-                    "Apply this match? [y] Yes  [n] Search/select another  [s] Skip this album",
-                    choices=["y", "n", "s"],
-                    default="y",
-                ).strip().lower()
-                if ans == "s":
-                    console.print(f"[yellow]⏭ Skipped '{group.folder.name}'.[/yellow]")
-                    return "skipped"
-                if ans == "n":
-                    chosen = select_online_release_interactive(default_q)
-                    if chosen is None:
-                        if not Confirm.ask("No release selected. Still search & download missing lyrics for this album?", default=False):
-                            console.print(f"[yellow]⏭ Skipped '{group.folder.name}'.[/yellow]")
-                            return "skipped"
-            finally:
-                if progress is not None:
-                    progress.start()
-    else:
-        console.print(f"[yellow]No automatic release match found for '{group.folder.name}'.[/yellow]")
-        if interactive:
-            if progress is not None:
-                progress.stop()
-            try:
-                ans = Prompt.ask(
-                    "No match found: [n] Search manually  [s] Skip this album",
-                    choices=["n", "s"],
-                    default="n",
-                ).strip().lower()
-                if ans == "s":
-                    console.print(f"[yellow]⏭ Skipped '{group.folder.name}'.[/yellow]")
-                    return "skipped"
+            ans = Prompt.ask(
+                "Apply this match? [y] Yes  [n] Search/select another  [s] Skip this album",
+                choices=["y", "n", "s"],
+                default="y",
+            ).strip().lower()
+            if ans == "s":
+                console.print(f"[yellow]⏭ Skipped '{group.folder.name}'.[/yellow]")
+                return "skipped"
+            if ans == "n":
                 chosen = select_online_release_interactive(default_q)
                 if chosen is None:
                     if not Confirm.ask("No release selected. Still search & download missing lyrics for this album?", default=False):
                         console.print(f"[yellow]⏭ Skipped '{group.folder.name}'.[/yellow]")
                         return "skipped"
-            finally:
-                if progress is not None:
-                    progress.start()
+    else:
+        console.print(f"[yellow]No automatic release match found for '{group.folder.name}'.[/yellow]")
+        if interactive:
+            ans = Prompt.ask(
+                "No match found: [n] Search manually  [s] Skip this album",
+                choices=["n", "s"],
+                default="n",
+            ).strip().lower()
+            if ans == "s":
+                console.print(f"[yellow]⏭ Skipped '{group.folder.name}'.[/yellow]")
+                return "skipped"
+            chosen = select_online_release_interactive(default_q)
+            if chosen is None:
+                if not Confirm.ask("No release selected. Still search & download missing lyrics for this album?", default=False):
+                    console.print(f"[yellow]⏭ Skipped '{group.folder.name}'.[/yellow]")
+                    return "skipped"
 
-    if chosen:
-        if progress is not None and sub_task_id is not None:
-            progress.reset(sub_task_id, total=len(group.tracks), description="Writing missing tags...")
+    own_progress = progress is None
+    if own_progress:
+        progress = make_progress(transient=True)
+        progress.start()
+        sub_task_id = progress.add_task("Applying metadata...", total=len(group.tracks))
 
-        updated_files = 0
-        for idx, tr in enumerate(group.tracks, start=1):
+    try:
+        if chosen:
             if progress is not None and sub_task_id is not None:
-                progress.update(sub_task_id, description=f"Tagging ({idx}/{len(group.tracks)}): {_short(tr.path.name, 24)}")
+                progress.reset(sub_task_id, total=len(group.tracks), description="Writing missing tags...")
 
-            rel_tr = chosen.tracks[idx - 1] if idx <= len(chosen.tracks) else {}
-            updates: Dict[str, Optional[str]] = {}
+            updated_files = 0
+            for idx, tr in enumerate(group.tracks, start=1):
+                if progress is not None and sub_task_id is not None:
+                    progress.update(sub_task_id, description=f"Tagging ({idx}/{len(group.tracks)}): {_short(tr.path.name, 24)}")
 
-            if not tr.artist.strip() and chosen.artist:
-                updates["artist"] = chosen.artist
-            if not tr.album_artist.strip() and chosen.artist:
-                updates["album_artist"] = chosen.artist
-            if not tr.album.strip() and chosen.album:
-                updates["album"] = chosen.album
-            if not tr.date.strip() and chosen.year:
-                updates["date"] = chosen.year
-            if not tr.genre.strip() and chosen.genre:
-                updates["genre"] = chosen.genre
-            if not tr.title.strip() and rel_tr.get("title"):
-                updates["title"] = rel_tr["title"]
-            if not tr.track_num.strip():
-                updates["track_num"] = rel_tr.get("track") or str(idx)
-                updates["total_tracks"] = rel_tr.get("total_tracks") or str(len(group.tracks))
-            if not tr.disc_num.strip() and rel_tr.get("disc"):
-                updates["disc_num"] = rel_tr["disc"]
-                updates["total_discs"] = rel_tr.get("total_discs") or "1"
+                rel_tr = chosen.tracks[idx - 1] if idx <= len(chosen.tracks) else {}
+                updates: Dict[str, Optional[str]] = {}
 
-            if updates:
-                if write_track_metadata(tr.path, updates):
-                    updated_files += 1
+                if not tr.artist.strip() and chosen.artist:
+                    updates["artist"] = chosen.artist
+                if not tr.album_artist.strip() and chosen.artist:
+                    updates["album_artist"] = chosen.artist
+                if not tr.album.strip() and chosen.album:
+                    updates["album"] = chosen.album
+                if not tr.date.strip() and chosen.year:
+                    updates["date"] = chosen.year
+                if not tr.genre.strip() and chosen.genre:
+                    updates["genre"] = chosen.genre
+                if not tr.title.strip() and rel_tr.get("title"):
+                    updates["title"] = rel_tr["title"]
+                if not tr.track_num.strip():
+                    updates["track_num"] = rel_tr.get("track") or str(idx)
+                    updates["total_tracks"] = rel_tr.get("total_tracks") or str(len(group.tracks))
+                if not tr.disc_num.strip() and rel_tr.get("disc"):
+                    updates["disc_num"] = rel_tr["disc"]
+                    updates["total_discs"] = rel_tr.get("total_discs") or "1"
 
-            if progress is not None and sub_task_id is not None:
-                progress.advance(sub_task_id)
+                if updates:
+                    if write_track_metadata(tr.path, updates):
+                        updated_files += 1
 
-        console.print(f"[green]✓ Filled missing tags on {updated_files}/{len(group.tracks)} tracks.[/green]")
+                if progress is not None and sub_task_id is not None:
+                    progress.advance(sub_task_id)
 
-        needs_art = (not group.cover_file) or any(not t.has_embedded_art for t in group.tracks)
-        if needs_art and chosen.art_url:
-            if progress is not None and sub_task_id is not None:
-                progress.update(sub_task_id, description=f"Downloading cover art ({chosen.source})...")
+            console.print(f"[green]✓ Filled missing tags on {updated_files}/{len(group.tracks)} tracks.[/green]")
+
+            needs_art = (not group.cover_file) or any(not t.has_embedded_art for t in group.tracks)
+            if needs_art and chosen.art_url:
+                if progress is not None and sub_task_id is not None:
+                    progress.update(sub_task_id, description=f"Downloading cover art ({chosen.source})...")
                 img = download_artwork(chosen.art_url)
-            else:
-                with console.status(f"[cyan]Downloading high-resolution cover art from {chosen.source}...[/cyan]"):
-                    img = download_artwork(chosen.art_url)
-            if img:
-                apply_artwork_to_group(
-                    group,
-                    img,
-                    base_dir,
-                    save_undo=False,
-                    progress=progress,
-                    sub_task_id=sub_task_id,
-                )
-            else:
-                console.print("[yellow]Could not download artwork from this release.[/yellow]")
+                if img:
+                    apply_artwork_to_group(
+                        group,
+                        img,
+                        base_dir,
+                        save_undo=False,
+                        progress=progress,
+                        sub_task_id=sub_task_id,
+                    )
+                else:
+                    console.print("[yellow]Could not download artwork from this release.[/yellow]")
 
-    if progress is not None and sub_task_id is not None:
-        progress.update(sub_task_id, description=f"Refreshing track metadata: {_short(group.folder.name, 22)}")
-    current = rescan_single_group(group, base_dir) or group
+        if progress is not None and sub_task_id is not None:
+            progress.update(sub_task_id, description=f"Refreshing track metadata: {_short(group.folder.name, 22)}")
+        current = rescan_single_group(group, base_dir) or group
 
-    if any(not t.has_lyrics for t in current.tracks):
-        if progress is None:
-            console.print("[cyan]Checking LRCLIB -> Lyrics.ovh -> ChartLyrics for missing lyrics...[/cyan]")
-        batch_download_lyrics_for_group(
-            current,
-            base_dir,
-            overwrite_existing=False,
-            save_undo=False,
-            progress=progress,
-            sub_task_id=sub_task_id,
-        )
+        if any(not t.has_lyrics for t in current.tracks):
+            batch_download_lyrics_for_group(
+                current,
+                base_dir,
+                overwrite_existing=False,
+                save_undo=False,
+                progress=progress,
+                sub_task_id=sub_task_id,
+            )
+    finally:
+        if own_progress and progress is not None:
+            progress.stop()
 
     return "applied"
 
@@ -3195,31 +3195,47 @@ def _execute_batch_auto_complete(base_dir: Path, target_groups: List[AlbumGroup]
     applied_count = 0
     skipped_count = 0
 
-    with make_progress(transient=False) as progress:
-        album_task = progress.add_task("Batch Albums", total=len(target_groups))
-        sub_task = progress.add_task("Initializing...", total=4)
-
+    if interactive:
+        # Interactive mode: avoid persistent Live progress bars so Prompt.ask() is never overwritten
         for idx, g in enumerate(target_groups, start=1):
-            progress.update(
-                album_task,
-                description=f"Album ({idx}/{len(target_groups)}): {_short(g.folder.name, 26)}",
-            )
             console.print(f"\n[bold white]=== [{idx}/{len(target_groups)}] {g.folder.name} ===[/bold white]")
             outcome = run_auto_complete_for_group(
                 g,
                 base_dir,
-                interactive=interactive,
-                progress=progress,
-                sub_task_id=sub_task,
+                interactive=True,
+                progress=None,
+                sub_task_id=None,
             )
             if outcome == "skipped":
                 skipped_count += 1
             else:
                 applied_count += 1
-            progress.advance(album_task)
-            time.sleep(0.25)
+            time.sleep(0.15)
+    else:
+        # Unattended mode: continuous transient Progress bar with zero stop()/start() interruptions
+        with make_progress(transient=True) as progress:
+            album_task = progress.add_task("Batch Albums", total=len(target_groups))
+            sub_task = progress.add_task("Initializing...", total=4)
 
-        progress.update(sub_task, completed=4, total=4, description="Finished all queued albums")
+            for idx, g in enumerate(target_groups, start=1):
+                progress.update(
+                    album_task,
+                    description=f"Album ({idx}/{len(target_groups)}): {_short(g.folder.name, 26)}",
+                )
+                console.print(f"\n[bold white]=== [{idx}/{len(target_groups)}] {g.folder.name} ===[/bold white]")
+                outcome = run_auto_complete_for_group(
+                    g,
+                    base_dir,
+                    interactive=False,
+                    progress=progress,
+                    sub_task_id=sub_task,
+                )
+                if outcome == "skipped":
+                    skipped_count += 1
+                else:
+                    applied_count += 1
+                progress.advance(album_task)
+                time.sleep(0.15)
 
     console.print(
         f"\n[bold green]✓ Batch complete: processed {applied_count} album(s), skipped {skipped_count} album(s).[/bold green]"
@@ -3358,7 +3374,7 @@ def action_checklist_batch_edit(base_dir: Path, groups: List[AlbumGroup]):
             description=f"Batch Download Lyrics ({len(selected)} albums)",
             tracks=all_tracks,
         )
-        with make_progress(transient=False) as progress:
+        with make_progress(transient=True) as progress:
             alb_task = progress.add_task("Albums", total=len(selected))
             sub_task = progress.add_task("Fetching lyrics...", total=1)
             for idx, g in enumerate(selected, start=1):
