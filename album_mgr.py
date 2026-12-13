@@ -28,13 +28,25 @@ from mutagen.oggvorbis import OggVorbis
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
 # ===========================================================================
 # DISCOGS API CONFIGURATION
-# Paste your free Discogs Personal Access Token between the quotes below
+# Paste your free Discogs Personal Access Token between the quotes below,
+# or export DISCOGS_TOKEN="your_token" in ~/.bashrc
 # (Get one at: https://www.discogs.com/settings/developers -> Generate new token)
 # ===========================================================================
 DISCOGS_TOKEN = ""
@@ -72,7 +84,7 @@ IGNORED_MB_TAGS = {
     "cd", "vinyl", "flac", "lossless", "fixme", "check"
 }
 
-USER_AGENT = "UbuntuServerAlbumManager/1.4 (+https://andreos.org)"
+USER_AGENT = "UbuntuServerAlbumManager/1.5 (+https://github.com/local-cli-tool)"
 
 # In-memory cache for analyzed Dynamic Range scores: {str(path): dr_int}
 DR_CACHE: Dict[str, int] = {}
@@ -80,6 +92,20 @@ DR_CACHE: Dict[str, int] = {}
 
 def get_discogs_token() -> str:
     return (DISCOGS_TOKEN or os.environ.get("DISCOGS_TOKEN") or "").strip()
+
+
+def make_progress(transient: bool = True) -> Progress:
+    return Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+        BarColumn(bar_width=32),
+        MofNCompleteColumn(),
+        TaskProgressColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+        transient=transient,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -159,27 +185,21 @@ def format_bitrate(bps: int) -> str:
 def compute_track_dynamic_range(path: Path, sample_rate: int) -> Optional[int]:
     """
     Calculate Crest-Factor Dynamic Range (DR value) by decoding audio to 16-bit stereo PCM
-    via flac or ffmpeg in 3-second blocks.
+    via ffmpeg or flac in 3-second blocks.
     """
     sr = sample_rate if sample_rate > 0 else 44100
     cmd: Optional[List[str]] = None
 
-    if path.suffix.lower() == ".flac" and shutil.which("flac"):
+    if shutil.which("ffmpeg"):
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", str(path),
+            "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", str(sr), "-",
+        ]
+    elif path.suffix.lower() == ".flac" and shutil.which("flac"):
         cmd = [
             "flac", "-d", "-c", "--silent",
             "--force-raw-format", "--endian=little", "--sign=signed",
             str(path),
-        ]
-        # Note: flac raw output preserves native bit depth; use ffmpeg when available for uniform s16le
-        if shutil.which("ffmpeg"):
-            cmd = [
-                "ffmpeg", "-v", "error", "-i", str(path),
-                "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", str(sr), "-",
-            ]
-    elif shutil.which("ffmpeg"):
-        cmd = [
-            "ffmpeg", "-v", "error", "-i", str(path),
-            "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", str(sr), "-",
         ]
 
     if not cmd:
@@ -785,7 +805,7 @@ def write_track_metadata(
 
 
 # ---------------------------------------------------------------------------
-# Undo Snapshot System (#12 - .albumz-undo.json inside BASE_DIR)
+# Undo Snapshot System (.albumz-undo.json inside BASE_DIR)
 # ---------------------------------------------------------------------------
 
 UNDO_FILENAME = ".albumz-undo.json"
@@ -912,7 +932,6 @@ def action_perform_undo(base_dir: Path):
     if not Confirm.ask("Revert this operation now?", default=True):
         return
 
-    # 1. Revert any file renames
     reverted_renames = 0
     for item in data.get("renames", []):
         old_p = Path(item["old_path"])
@@ -927,37 +946,39 @@ def action_perform_undo(base_dir: Path):
                     pass
             reverted_renames += 1
 
-    # 2. Revert metadata, lyrics, sidecars & embedded cover art
+    entries = data.get("files", [])
     reverted_files = 0
-    for entry in data.get("files", []):
-        fp = Path(entry["path"])
-        if not is_within_base(fp, base_dir) or not fp.is_file():
-            continue
-        tags = entry.get("tags", {})
-        lyr_text = entry.get("lyrics_text", "")
-        art_bytes = base64.b64decode(entry["art_b64"]) if entry.get("art_b64") else None
+    if entries:
+        with make_progress(transient=True) as progress:
+            task = progress.add_task("Restoring original tags & artwork...", total=len(entries))
+            for entry in entries:
+                fp = Path(entry["path"])
+                if is_within_base(fp, base_dir) and fp.is_file():
+                    tags = entry.get("tags", {})
+                    lyr_text = entry.get("lyrics_text", "")
+                    art_bytes = base64.b64decode(entry["art_b64"]) if entry.get("art_b64") else None
 
-        if entry.get("include_art") and not art_bytes:
-            clear_embedded_art(fp)
+                    if entry.get("include_art") and not art_bytes:
+                        clear_embedded_art(fp)
 
-        if write_track_metadata(fp, tags, cover_bytes=art_bytes, lyrics_text=lyr_text, save_lrc_sidecar=False):
-            reverted_files += 1
+                    if write_track_metadata(fp, tags, cover_bytes=art_bytes, lyrics_text=lyr_text, save_lrc_sidecar=False):
+                        reverted_files += 1
 
-        lrc_p = fp.with_suffix(".lrc")
-        orig_sidecar = entry.get("sidecar_lrc")
-        if orig_sidecar is None:
-            if lrc_p.is_file():
-                try:
-                    lrc_p.unlink()
-                except OSError:
-                    pass
-        else:
-            try:
-                lrc_p.write_text(orig_sidecar, encoding="utf-8")
-            except OSError:
-                pass
+                    lrc_p = fp.with_suffix(".lrc")
+                    orig_sidecar = entry.get("sidecar_lrc")
+                    if orig_sidecar is None:
+                        if lrc_p.is_file():
+                            try:
+                                lrc_p.unlink()
+                            except OSError:
+                                pass
+                    else:
+                        try:
+                            lrc_p.write_text(orig_sidecar, encoding="utf-8")
+                        except OSError:
+                            pass
+                progress.advance(task)
 
-    # 3. Revert folder cover file if backed up
     fc = data.get("folder_cover")
     if fc and fc.get("folder"):
         f_dir = Path(fc["folder"])
@@ -986,7 +1007,7 @@ def action_perform_undo(base_dir: Path):
 
 
 # ---------------------------------------------------------------------------
-# Directory Scanner & Conflict Detector (#11)
+# Directory Scanner & Conflict Detector (With Live Progress Bar)
 # ---------------------------------------------------------------------------
 
 def is_within_base(target: Path, base_dir: Path) -> bool:
@@ -1022,10 +1043,9 @@ def track_sort_key(t: TrackInfo):
 
 
 def detect_group_conflicts(group: AlbumGroup) -> List[str]:
-    """Detect duplicate track numbers or mixed-format copies of the same song (#11)."""
+    """Detect duplicate track numbers or mixed-format copies of the same song."""
     warnings: List[str] = []
 
-    # 1. Duplicate (disc, track_num)
     by_slot: Dict[Tuple[str, int], List[TrackInfo]] = {}
     for t in group.tracks:
         if t.track_num.isdigit():
@@ -1037,7 +1057,6 @@ def detect_group_conflicts(group: AlbumGroup) -> List[str]:
             names = ", ".join(f"{x.path.name}" for x in items)
             warnings.append(f"Duplicate Track #{t_num:02d} (Disc {d_key}): {names}")
 
-    # 2. Same normalized stem across different extensions (e.g., Song.flac + Song.mp3)
     by_stem: Dict[str, List[TrackInfo]] = {}
     for t in group.tracks:
         norm_stem = re.sub(r"\s+", " ", t.path.stem.strip().lower())
@@ -1052,51 +1071,145 @@ def detect_group_conflicts(group: AlbumGroup) -> List[str]:
     return warnings
 
 
-def scan_base_dir(base_dir: Path) -> List[AlbumGroup]:
-    groups: List[AlbumGroup] = []
-
-    loose_tracks: List[TrackInfo] = []
-    for item in sorted(base_dir.iterdir()):
-        if item.is_file() and item.suffix.lower() in SUPPORTED_EXTS:
-            tr = read_track(item)
-            if tr:
-                loose_tracks.append(tr)
-
-    if loose_tracks:
+def rescan_single_group(group: AlbumGroup, base_dir: Path) -> Optional[AlbumGroup]:
+    """Fast single-folder rescan without walking unrelated sibling folders."""
+    if group.is_loose_root:
+        loose_tracks: List[TrackInfo] = []
+        for item in sorted(base_dir.iterdir()):
+            if item.is_file() and item.suffix.lower() in SUPPORTED_EXTS:
+                tr = read_track(item)
+                if tr:
+                    loose_tracks.append(tr)
+        if not loose_tracks:
+            return None
         loose_tracks.sort(key=track_sort_key)
-        groups.append(
-            AlbumGroup(
-                key="__root_loose__",
-                folder=base_dir,
-                is_loose_root=True,
-                tracks=loose_tracks,
-                cover_file=find_folder_cover(base_dir),
-            )
+        return AlbumGroup(
+            key="__root_loose__",
+            folder=base_dir,
+            is_loose_root=True,
+            tracks=loose_tracks,
+            cover_file=find_folder_cover(base_dir),
         )
 
-    for sub in sorted(base_dir.iterdir()):
-        if not sub.is_dir() or sub.name.startswith("."):
+    if not group.folder.is_dir():
+        return None
+    sub_tracks: List[TrackInfo] = []
+    for root, dirs, files in os.walk(group.folder):
+        dirs[:] = [d for d in sorted(dirs) if not d.startswith(".")]
+        for f in sorted(files):
+            fp = Path(root) / f
+            if fp.suffix.lower() in SUPPORTED_EXTS:
+                tr = read_track(fp)
+                if tr:
+                    sub_tracks.append(tr)
+    if not sub_tracks:
+        return None
+    sub_tracks.sort(key=track_sort_key)
+    return AlbumGroup(
+        key=group.folder.name,
+        folder=group.folder,
+        is_loose_root=False,
+        tracks=sub_tracks,
+        cover_file=find_folder_cover(group.folder),
+    )
+
+
+def scan_base_dir(base_dir: Path, show_progress: bool = True) -> List[AlbumGroup]:
+    loose_paths: List[Path] = []
+    sub_buckets: List[Tuple[Path, List[Path]]] = []
+
+    for item in sorted(base_dir.iterdir()):
+        if item.name.startswith("."):
             continue
-        sub_tracks: List[TrackInfo] = []
-        for root, dirs, files in os.walk(sub):
-            dirs[:] = [d for d in sorted(dirs) if not d.startswith(".")]
-            for f in sorted(files):
-                fp = Path(root) / f
-                if fp.suffix.lower() in SUPPORTED_EXTS:
+        if item.is_file() and item.suffix.lower() in SUPPORTED_EXTS:
+            loose_paths.append(item)
+        elif item.is_dir():
+            bucket_files: List[Path] = []
+            for root, dirs, files in os.walk(item):
+                dirs[:] = [d for d in sorted(dirs) if not d.startswith(".")]
+                for f in sorted(files):
+                    fp = Path(root) / f
+                    if fp.suffix.lower() in SUPPORTED_EXTS:
+                        bucket_files.append(fp)
+            if bucket_files:
+                sub_buckets.append((item, bucket_files))
+
+    total_files = len(loose_paths) + sum(len(b[1]) for b in sub_buckets)
+    groups: List[AlbumGroup] = []
+
+    if total_files == 0:
+        return groups
+
+    if show_progress:
+        with make_progress(transient=True) as progress:
+            task = progress.add_task("Scanning library...", total=total_files)
+
+            if loose_paths:
+                loose_tracks: List[TrackInfo] = []
+                for fp in loose_paths:
+                    progress.update(task, description=f"Scanning: {fp.name[:34]}")
+                    tr = read_track(fp)
+                    if tr:
+                        loose_tracks.append(tr)
+                    progress.advance(task)
+                if loose_tracks:
+                    loose_tracks.sort(key=track_sort_key)
+                    groups.append(
+                        AlbumGroup(
+                            key="__root_loose__",
+                            folder=base_dir,
+                            is_loose_root=True,
+                            tracks=loose_tracks,
+                            cover_file=find_folder_cover(base_dir),
+                        )
+                    )
+
+            for sub, bucket_files in sub_buckets:
+                sub_tracks: List[TrackInfo] = []
+                for fp in bucket_files:
+                    progress.update(task, description=f"Scanning: {sub.name[:34]}")
                     tr = read_track(fp)
                     if tr:
                         sub_tracks.append(tr)
-        if sub_tracks:
-            sub_tracks.sort(key=track_sort_key)
-            groups.append(
-                AlbumGroup(
-                    key=sub.name,
-                    folder=sub,
-                    is_loose_root=False,
-                    tracks=sub_tracks,
-                    cover_file=find_folder_cover(sub),
+                    progress.advance(task)
+                if sub_tracks:
+                    sub_tracks.sort(key=track_sort_key)
+                    groups.append(
+                        AlbumGroup(
+                            key=sub.name,
+                            folder=sub,
+                            is_loose_root=False,
+                            tracks=sub_tracks,
+                            cover_file=find_folder_cover(sub),
+                        )
+                    )
+    else:
+        if loose_paths:
+            loose_tracks = [tr for fp in loose_paths if (tr := read_track(fp)) is not None]
+            if loose_tracks:
+                loose_tracks.sort(key=track_sort_key)
+                groups.append(
+                    AlbumGroup(
+                        key="__root_loose__",
+                        folder=base_dir,
+                        is_loose_root=True,
+                        tracks=loose_tracks,
+                        cover_file=find_folder_cover(base_dir),
+                    )
                 )
-            )
+        for sub, bucket_files in sub_buckets:
+            sub_tracks = [tr for fp in bucket_files if (tr := read_track(fp)) is not None]
+            if sub_tracks:
+                sub_tracks.sort(key=track_sort_key)
+                groups.append(
+                    AlbumGroup(
+                        key=sub.name,
+                        folder=sub,
+                        is_loose_root=False,
+                        tracks=sub_tracks,
+                        cover_file=find_folder_cover(sub),
+                    )
+                )
 
     return groups
 
@@ -1454,8 +1567,14 @@ def fetch_release_details(rel: OnlineRelease) -> OnlineRelease:
     return fetch_itunes_details(rel)
 
 
-def search_all_databases(query: str) -> List[OnlineRelease]:
+def search_all_databases(query: str, silent: bool = False) -> List[OnlineRelease]:
     has_discogs = bool(get_discogs_token())
+    if silent:
+        mb = search_musicbrainz(query, limit=5)
+        it = search_itunes(query, limit=5)
+        dg = search_discogs(query, limit=5) if has_discogs else []
+        return mb + it + dg
+
     label = "MusicBrainz, iTunes & Discogs" if has_discogs else "MusicBrainz & iTunes"
     with console.status(f"[cyan]Searching {label} for '{query}'...[/cyan]"):
         mb = search_musicbrainz(query, limit=5)
@@ -1767,7 +1886,13 @@ def render_main_screen(base_dir: Path, groups: List[AlbumGroup], show_all_files:
 # Artwork, Metadata, Genre, Track, FLAC, ReplayGain, DR & Lyrics Actions
 # ---------------------------------------------------------------------------
 
-def apply_artwork_to_group(group: AlbumGroup, img_bytes: bytes, base_dir: Path, save_undo: bool = True):
+def apply_artwork_to_group(
+    group: AlbumGroup,
+    img_bytes: bytes,
+    base_dir: Path,
+    save_undo: bool = True,
+    silent: bool = False,
+):
     if not is_within_base(group.folder, base_dir):
         console.print("[bold red]Safety block: target folder is outside current directory.[/bold red]")
         return
@@ -1796,9 +1921,17 @@ def apply_artwork_to_group(group: AlbumGroup, img_bytes: bytes, base_dir: Path, 
     cover_path.write_bytes(img_bytes)
 
     ok_count = 0
-    for tr in group.tracks:
-        if write_track_metadata(tr.path, {}, cover_bytes=img_bytes):
-            ok_count += 1
+    if not silent and len(group.tracks) > 1:
+        with make_progress(transient=True) as progress:
+            task = progress.add_task(f"Embedding {cover_path.name}...", total=len(group.tracks))
+            for tr in group.tracks:
+                if write_track_metadata(tr.path, {}, cover_bytes=img_bytes):
+                    ok_count += 1
+                progress.advance(task)
+    else:
+        for tr in group.tracks:
+            if write_track_metadata(tr.path, {}, cover_bytes=img_bytes):
+                ok_count += 1
 
     dim_info = f" ({w}x{h})" if w and h else ""
     console.print(
@@ -1806,10 +1939,18 @@ def apply_artwork_to_group(group: AlbumGroup, img_bytes: bytes, base_dir: Path, 
     )
 
 
-def batch_download_lyrics_for_group(group: AlbumGroup, base_dir: Path, overwrite_existing: bool = False, save_undo: bool = True):
+def batch_download_lyrics_for_group(
+    group: AlbumGroup,
+    base_dir: Path,
+    overwrite_existing: bool = False,
+    save_undo: bool = True,
+    progress: Optional[Progress] = None,
+    sub_task_id: Optional[TaskID] = None,
+):
     targets = group.tracks if overwrite_existing else [t for t in group.tracks if not t.has_lyrics]
     if not targets:
-        console.print("[green]All tracks already have lyrics.[/green]")
+        if progress is None:
+            console.print("[green]All tracks already have lyrics.[/green]")
         return
 
     if save_undo:
@@ -1819,16 +1960,27 @@ def batch_download_lyrics_for_group(group: AlbumGroup, base_dir: Path, overwrite
             tracks=targets,
         )
 
+    own_progress = progress is None
+    if own_progress:
+        progress = make_progress(transient=True)
+        progress.start()
+        sub_task_id = progress.add_task("Fetching lyrics...", total=len(targets))
+    elif sub_task_id is not None:
+        progress.reset(sub_task_id, total=len(targets), description="Fetching lyrics...")
+
     saved_count = 0
-    for tr in targets:
-        artist = (tr.artist or tr.album_artist or group.display_artist).strip()
-        title = (tr.title or tr.path.stem).strip()
-        album = (tr.album or group.display_album).strip()
+    try:
+        for idx, tr in enumerate(targets, start=1):
+            artist = (tr.artist or tr.album_artist or group.display_artist).strip()
+            title = (tr.title or tr.path.stem).strip()
+            album = (tr.album or group.display_album).strip()
 
-        if artist == "Unknown Artist":
-            artist = ""
+            if artist == "Unknown Artist":
+                artist = ""
 
-        with console.status(f"[cyan]Searching LRCLIB -> Lyrics.ovh -> ChartLyrics for: {artist} - {title}...[/cyan]"):
+            if progress is not None and sub_task_id is not None:
+                progress.update(sub_task_id, description=f"Lyrics ({idx}/{len(targets)}): {title[:32]}")
+
             res = fetch_lyrics_with_fallbacks(
                 artist=artist,
                 title=title,
@@ -1837,15 +1989,21 @@ def batch_download_lyrics_for_group(group: AlbumGroup, base_dir: Path, overwrite
             )
             time.sleep(0.2)
 
-        if res and res.best_lyrics:
-            if write_track_metadata(tr.path, {}, lyrics_text=res.best_lyrics, save_lrc_sidecar=True):
-                kind = "Synced LRC" if res.is_synced else "Plain"
-                console.print(
-                    f"  [green]✓[/green] {tr.path.name}  ([cyan]{kind}[/cyan] via [bold]{res.source}[/bold])"
-                )
-                saved_count += 1
-        else:
-            console.print(f"  [yellow]✗[/yellow] {tr.path.name}  [dim](not found in any lyrics database)[/dim]")
+            if res and res.best_lyrics:
+                if write_track_metadata(tr.path, {}, lyrics_text=res.best_lyrics, save_lrc_sidecar=True):
+                    kind = "Synced LRC" if res.is_synced else "Plain"
+                    console.print(
+                        f"  [green]✓[/green] {tr.path.name}  ([cyan]{kind}[/cyan] via [bold]{res.source}[/bold])"
+                    )
+                    saved_count += 1
+            else:
+                console.print(f"  [yellow]✗[/yellow] {tr.path.name}  [dim](not found in any lyrics database)[/dim]")
+
+            if progress is not None and sub_task_id is not None:
+                progress.advance(sub_task_id)
+    finally:
+        if own_progress and progress is not None:
+            progress.stop()
 
     console.print(f"[bold green]✓ Downloaded & embedded lyrics for {saved_count}/{len(targets)} tracks.[/bold green]")
 
@@ -2069,17 +2227,19 @@ def action_edit_genre(group: AlbumGroup, base_dir: Path):
 
     save_undo_snapshot(base_dir, description=f"Set Genre '{chosen_genre}' on '{group.display_album}'", tracks=group.tracks)
     count = 0
-    for tr in group.tracks:
-        if only_missing and tr.genre.strip():
-            continue
-        if write_track_metadata(tr.path, {"genre": chosen_genre}):
-            count += 1
+    with make_progress(transient=True) as progress:
+        task = progress.add_task(f"Writing genre '{chosen_genre}'...", total=len(group.tracks))
+        for tr in group.tracks:
+            if not (only_missing and tr.genre.strip()):
+                if write_track_metadata(tr.path, {"genre": chosen_genre}):
+                    count += 1
+            progress.advance(task)
 
     console.print(f"[bold green]✓ Applied Genre '{chosen_genre}' to {count}/{len(group.tracks)} tracks.[/bold green]")
 
 
 def action_edit_single_track(group: AlbumGroup, base_dir: Path):
-    """Per-Track Tag Editor (#7)."""
+    """Per-Track Tag Editor."""
     console.print("\n[bold cyan]--- Edit Individual Track Tags ---[/bold cyan]")
     raw_idx = Prompt.ask(f"Enter track number (1-{len(group.tracks)})").strip()
     if not raw_idx.isdigit() or not (1 <= int(raw_idx) <= len(group.tracks)):
@@ -2132,7 +2292,7 @@ def action_edit_single_track(group: AlbumGroup, base_dir: Path):
 
 
 def action_verify_flac_integrity(group: AlbumGroup):
-    """FLAC Audio Stream & MD5 Checksum Verification (#1)."""
+    """FLAC Audio Stream & MD5 Checksum Verification (flac -t)."""
     console.print("\n[bold cyan]--- FLAC Stream & MD5 Integrity Check (flac -t) ---[/bold cyan]")
     flac_tracks = [t for t in group.tracks if t.ext == ".flac"]
     if not flac_tracks:
@@ -2153,27 +2313,29 @@ def action_verify_flac_integrity(group: AlbumGroup):
 
     passed = 0
     failed = 0
-    for idx, tr in enumerate(flac_tracks, start=1):
-        md5_state = "Unknown"
-        try:
-            f_obj = FLAC(str(tr.path))
-            md5_val = getattr(f_obj.info, "md5_signature", 0)
-            md5_state = "[green]Present[/green]" if md5_val else "[yellow]Unset (0)[/yellow]"
-        except Exception:
-            md5_state = "[red]Header Err[/red]"
+    with make_progress(transient=True) as progress:
+        task = progress.add_task("Verifying FLAC streams...", total=len(flac_tracks))
+        for idx, tr in enumerate(flac_tracks, start=1):
+            progress.update(task, description=f"Testing: {tr.path.name[:36]}")
+            try:
+                f_obj = FLAC(str(tr.path))
+                md5_val = getattr(f_obj.info, "md5_signature", 0)
+                md5_state = "[green]Present[/green]" if md5_val else "[yellow]Unset (0)[/yellow]"
+            except Exception:
+                md5_state = "[red]Header Err[/red]"
 
-        with console.status(f"[cyan]Testing {tr.path.name}...[/cyan]"):
             res = subprocess.run([flac_bin, "-t", "--silent", str(tr.path)], capture_output=True, text=True)
 
-        if res.returncode == 0:
-            status_cell = "[bold green]PASS (Bit-Perfect)[/bold green]"
-            passed += 1
-        else:
-            err_msg = (res.stderr or "Corrupt FLAC frame / MD5 mismatch").strip().splitlines()[-1]
-            status_cell = f"[bold red]FAIL: {err_msg}[/bold red]"
-            failed += 1
+            if res.returncode == 0:
+                status_cell = "[bold green]PASS (Bit-Perfect)[/bold green]"
+                passed += 1
+            else:
+                err_msg = (res.stderr or "Corrupt FLAC frame / MD5 mismatch").strip().splitlines()[-1]
+                status_cell = f"[bold red]FAIL: {err_msg}[/bold red]"
+                failed += 1
 
-        table.add_row(str(idx), tr.path.name, md5_state, status_cell)
+            table.add_row(str(idx), tr.path.name, md5_state, status_cell)
+            progress.advance(task)
 
     console.print(table)
     if failed == 0:
@@ -2183,7 +2345,7 @@ def action_verify_flac_integrity(group: AlbumGroup):
 
 
 def action_apply_replaygain(group: AlbumGroup, base_dir: Path):
-    """Non-Destructive ReplayGain Loudness Tagging (#2)."""
+    """Non-Destructive ReplayGain Loudness Tagging."""
     console.print("\n[bold cyan]--- Apply Non-Destructive ReplayGain Loudness Tags ---[/bold cyan]")
     rsgain_bin = shutil.which("rsgain")
     metaflac_bin = shutil.which("metaflac")
@@ -2216,7 +2378,7 @@ def action_apply_replaygain(group: AlbumGroup, base_dir: Path):
 
 
 def action_analyze_dynamic_range(group: AlbumGroup):
-    """Dynamic Range (DR Crest Factor) Analyzer (#8)."""
+    """Dynamic Range (DR Crest Factor) Analyzer."""
     console.print("\n[bold cyan]--- Analyze Album & Track Dynamic Range (DR) ---[/bold cyan]")
     if not shutil.which("ffmpeg") and not shutil.which("flac"):
         console.print("[bold red]Install 'ffmpeg' or 'flac' to decode audio for DR analysis:[/bold red]")
@@ -2224,16 +2386,19 @@ def action_analyze_dynamic_range(group: AlbumGroup):
         return
 
     scores: List[int] = []
-    for tr in group.tracks:
-        with console.status(f"[cyan]Analyzing DR: {tr.path.name}...[/cyan]"):
+    with make_progress(transient=True) as progress:
+        task = progress.add_task("Analyzing Dynamic Range...", total=len(group.tracks))
+        for tr in group.tracks:
+            progress.update(task, description=f"Analyzing DR: {tr.path.name[:34]}")
             dr = compute_track_dynamic_range(tr.path, tr.sample_rate)
-        if dr is not None:
-            DR_CACHE[str(tr.path.resolve())] = dr
-            scores.append(dr)
-            color = "green" if dr >= 11 else ("yellow" if dr >= 8 else "red")
-            console.print(f"  [{color}]DR{dr:<2}[/{color}]  {tr.path.name}")
-        else:
-            console.print(f"  [dim]N/A [/dim]  {tr.path.name}")
+            if dr is not None:
+                DR_CACHE[str(tr.path.resolve())] = dr
+                scores.append(dr)
+                color = "green" if dr >= 11 else ("yellow" if dr >= 8 else "red")
+                console.print(f"  [{color}]DR{dr:<2}[/{color}]  {tr.path.name}")
+            else:
+                console.print(f"  [dim]N/A [/dim]  {tr.path.name}")
+            progress.advance(task)
 
     if scores:
         avg_dr = int(round(sum(scores) / len(scores)))
@@ -2244,31 +2409,60 @@ def run_auto_complete_for_group(
     group: AlbumGroup,
     base_dir: Path,
     interactive: bool = True,
+    progress: Optional[Progress] = None,
+    sub_task_id: Optional[TaskID] = None,
 ) -> bool:
     """Core auto-complete routine used by both single-album [1] and batch [B]."""
     default_q = f"{group.display_artist if group.display_artist != 'Unknown Artist' else ''} {group.display_album}".strip()
-    results = search_all_databases(default_q)
+
+    if progress is not None and sub_task_id is not None:
+        progress.reset(sub_task_id, total=4, description=f"Searching MB/iTunes/Discogs: {group.folder.name[:28]}")
+        results = search_all_databases(default_q, silent=True)
+        progress.advance(sub_task_id)
+    else:
+        results = search_all_databases(default_q, silent=False)
 
     chosen: Optional[OnlineRelease] = None
     if results:
         exact_track_matches = [r for r in results if r.track_count == len(group.tracks)]
         candidate = exact_track_matches[0] if exact_track_matches else results[0]
-        with console.status(f"[cyan]Fetching release details from {candidate.source}...[/cyan]"):
+        if progress is not None and sub_task_id is not None:
+            progress.update(sub_task_id, description=f"Fetching release from {candidate.source}...")
             chosen = fetch_release_details(candidate)
+            progress.advance(sub_task_id)
+        else:
+            with console.status(f"[cyan]Fetching release details from {candidate.source}...[/cyan]"):
+                chosen = fetch_release_details(candidate)
+
         console.print(
             f"Best match for [bold]{group.folder.name}[/bold]: [bold green]{chosen.artist}[/bold green] — "
             f"[bold cyan]{chosen.album}[/bold cyan] ({chosen.year or 'N/A'}"
             f"{f', {chosen.genre}' if chosen.genre else ''}) via {chosen.source}"
         )
         if interactive:
-            if not Confirm.ask("Apply missing metadata, genre, cover art & lyrics using this match?", default=True):
-                chosen = select_online_release_interactive(default_q)
+            if progress is not None:
+                progress.stop()
+            try:
+                if not Confirm.ask("Apply missing metadata, genre, cover art & lyrics using this match?", default=True):
+                    chosen = select_online_release_interactive(default_q)
+            finally:
+                if progress is not None:
+                    progress.start()
     else:
         console.print(f"[yellow]No automatic release match found for '{group.folder.name}'.[/yellow]")
         if interactive:
-            chosen = select_online_release_interactive(default_q)
+            if progress is not None:
+                progress.stop()
+            try:
+                chosen = select_online_release_interactive(default_q)
+            finally:
+                if progress is not None:
+                    progress.start()
 
     if chosen:
+        if progress is not None and sub_task_id is not None:
+            progress.update(sub_task_id, description=f"Writing missing tags ({len(group.tracks)} tracks)...")
+
         updated_files = 0
         for idx, tr in enumerate(group.tracks, start=1):
             rel_tr = chosen.tracks[idx - 1] if idx <= len(chosen.tracks) else {}
@@ -2297,22 +2491,39 @@ def run_auto_complete_for_group(
                 if write_track_metadata(tr.path, updates):
                     updated_files += 1
 
+        if progress is not None and sub_task_id is not None:
+            progress.advance(sub_task_id)
+
         console.print(f"[green]✓ Filled missing tags on {updated_files}/{len(group.tracks)} tracks.[/green]")
 
         needs_art = (not group.cover_file) or any(not t.has_embedded_art for t in group.tracks)
         if needs_art and chosen.art_url:
-            with console.status("[cyan]Downloading high-resolution cover art...[/cyan]"):
+            if progress is not None and sub_task_id is not None:
+                progress.update(sub_task_id, description="Downloading & embedding cover art...")
                 img = download_artwork(chosen.art_url)
+            else:
+                with console.status("[cyan]Downloading high-resolution cover art...[/cyan]"):
+                    img = download_artwork(chosen.art_url)
             if img:
-                apply_artwork_to_group(group, img, base_dir, save_undo=False)
+                apply_artwork_to_group(group, img, base_dir, save_undo=False, silent=(progress is not None))
             else:
                 console.print("[yellow]Could not download artwork from this release.[/yellow]")
 
-    refreshed = scan_base_dir(base_dir)
-    current = next((g for g in refreshed if g.key == group.key), group)
+    if progress is not None and sub_task_id is not None:
+        progress.advance(sub_task_id)
+
+    current = rescan_single_group(group, base_dir) or group
     if any(not t.has_lyrics for t in current.tracks):
-        console.print("[cyan]Checking LRCLIB -> Lyrics.ovh -> ChartLyrics for missing lyrics...[/cyan]")
-        batch_download_lyrics_for_group(current, base_dir, overwrite_existing=False, save_undo=False)
+        if progress is None:
+            console.print("[cyan]Checking LRCLIB -> Lyrics.ovh -> ChartLyrics for missing lyrics...[/cyan]")
+        batch_download_lyrics_for_group(
+            current,
+            base_dir,
+            overwrite_existing=False,
+            save_undo=False,
+            progress=progress,
+            sub_task_id=sub_task_id,
+        )
 
     return True
 
@@ -2330,9 +2541,9 @@ def action_auto_complete_missing(group: AlbumGroup, base_dir: Path):
 
 
 def action_batch_auto_complete_all(base_dir: Path):
-    """Batch Auto-Complete Across All Subfolders (#5)."""
+    """Batch Auto-Complete Across All Subfolders With Two-Tier Live Progress Bar."""
     console.print("\n[bold cyan]--- Batch Auto-Complete Across All Albums in Directory ---[/bold cyan]")
-    groups = scan_base_dir(base_dir)
+    groups = scan_base_dir(base_dir, show_progress=True)
     if not groups:
         console.print("[yellow]No albums found in current directory.[/yellow]")
         return
@@ -2378,10 +2589,27 @@ def action_batch_auto_complete_all(base_dir: Path):
     )
 
     interactive = mode == "2"
-    for idx, g in enumerate(incomplete, start=1):
-        console.print(f"\n[bold white]=== [{idx}/{len(incomplete)}] {g.folder.name} ===[/bold white]")
-        run_auto_complete_for_group(g, base_dir, interactive=interactive)
-        time.sleep(0.4)
+    with make_progress(transient=False) as progress:
+        album_task = progress.add_task("Batch Albums", total=len(incomplete))
+        sub_task = progress.add_task("Preparing...", total=4)
+
+        for idx, g in enumerate(incomplete, start=1):
+            progress.update(
+                album_task,
+                description=f"Batch Albums ({idx}/{len(incomplete)}): {g.folder.name[:26]}",
+            )
+            console.print(f"\n[bold white]=== [{idx}/{len(incomplete)}] {g.folder.name} ===[/bold white]")
+            run_auto_complete_for_group(
+                g,
+                base_dir,
+                interactive=interactive,
+                progress=progress,
+                sub_task_id=sub_task,
+            )
+            progress.advance(album_task)
+            time.sleep(0.3)
+
+        progress.update(sub_task, completed=4, total=4, description="Done")
 
     console.print(f"\n[bold green]✓ Batch auto-complete finished across {len(incomplete)} albums.[/bold green]")
 
@@ -2453,7 +2681,13 @@ def action_edit_artist_album(group: AlbumGroup, base_dir: Path):
             updates["genre"] = new_genre
 
         save_undo_snapshot(base_dir, description=f"Edit Album Metadata on '{group.display_album}'", tracks=group.tracks)
-        count = sum(1 for tr in group.tracks if write_track_metadata(tr.path, updates))
+        count = 0
+        with make_progress(transient=True) as progress:
+            task = progress.add_task("Updating tags...", total=len(group.tracks))
+            for tr in group.tracks:
+                if write_track_metadata(tr.path, updates):
+                    count += 1
+                progress.advance(task)
         console.print(f"[bold green]✓ Updated metadata on {count}/{len(group.tracks)} files.[/bold green]")
         return
 
@@ -2478,30 +2712,33 @@ def action_edit_artist_album(group: AlbumGroup, base_dir: Path):
     )
 
     count = 0
-    for idx, tr in enumerate(group.tracks, start=1):
-        updates = {
-            "album": chosen.album,
-            "artist": chosen.artist,
-            "album_artist": chosen.artist,
-        }
-        if chosen.year:
-            updates["date"] = chosen.year
-        if chosen.genre:
-            updates["genre"] = chosen.genre
+    with make_progress(transient=True) as progress:
+        task = progress.add_task("Writing release metadata...", total=len(group.tracks))
+        for idx, tr in enumerate(group.tracks, start=1):
+            updates = {
+                "album": chosen.album,
+                "artist": chosen.artist,
+                "album_artist": chosen.artist,
+            }
+            if chosen.year:
+                updates["date"] = chosen.year
+            if chosen.genre:
+                updates["genre"] = chosen.genre
 
-        if apply_track_titles and idx <= len(chosen.tracks):
-            rt = chosen.tracks[idx - 1]
-            if rt.get("title"):
-                updates["title"] = rt["title"]
-            if rt.get("track"):
-                updates["track_num"] = rt["track"]
-                updates["total_tracks"] = rt.get("total_tracks") or str(len(group.tracks))
-            if rt.get("disc"):
-                updates["disc_num"] = rt["disc"]
-                updates["total_discs"] = rt.get("total_discs") or "1"
+            if apply_track_titles and idx <= len(chosen.tracks):
+                rt = chosen.tracks[idx - 1]
+                if rt.get("title"):
+                    updates["title"] = rt["title"]
+                if rt.get("track"):
+                    updates["track_num"] = rt["track"]
+                    updates["total_tracks"] = rt.get("total_tracks") or str(len(group.tracks))
+                if rt.get("disc"):
+                    updates["disc_num"] = rt["disc"]
+                    updates["total_discs"] = rt.get("total_discs") or "1"
 
-        if write_track_metadata(tr.path, updates):
-            count += 1
+            if write_track_metadata(tr.path, updates):
+                count += 1
+            progress.advance(task)
 
     console.print(f"[bold green]✓ Applied '{chosen.artist} — {chosen.album}' to {count}/{len(group.tracks)} files.[/bold green]")
 
@@ -2693,41 +2930,42 @@ def action_group_into_collection(base_dir: Path):
                 break
 
     moved_count = 0
-    for src_path, d_num, d_tot, t_num, t_tot in move_plan:
-        if not is_within_base(src_path, base_dir):
-            continue
+    with make_progress(transient=True) as progress:
+        task = progress.add_task("Merging & tagging tracks...", total=len(move_plan))
+        for src_path, d_num, d_tot, t_num, t_tot in move_plan:
+            if is_within_base(src_path, base_dir):
+                dest_path = target_dir / src_path.name
+                if dest_path != src_path and dest_path.exists():
+                    dest_path = target_dir / f"D{d_num}_{src_path.name}"
 
-        dest_path = target_dir / src_path.name
-        if dest_path != src_path and dest_path.exists():
-            dest_path = target_dir / f"D{d_num}_{src_path.name}"
+                if src_path.resolve() != dest_path.resolve():
+                    shutil.move(str(src_path), str(dest_path))
+                    old_lrc = src_path.with_suffix(".lrc")
+                    if old_lrc.is_file():
+                        try:
+                            shutil.move(str(old_lrc), str(dest_path.with_suffix(".lrc")))
+                        except OSError:
+                            pass
 
-        if src_path.resolve() != dest_path.resolve():
-            shutil.move(str(src_path), str(dest_path))
-            old_lrc = src_path.with_suffix(".lrc")
-            if old_lrc.is_file():
-                try:
-                    shutil.move(str(old_lrc), str(dest_path.with_suffix(".lrc")))
-                except OSError:
-                    pass
+                tr_info = read_track(dest_path)
+                updates: Dict[str, Optional[str]] = {
+                    "album": album_title,
+                    "album_artist": album_artist,
+                    "disc_num": str(d_num),
+                    "total_discs": str(d_tot),
+                    "track_num": str(t_num),
+                    "total_tracks": str(t_tot),
+                }
+                if not tr_info or not tr_info.artist.strip():
+                    updates["artist"] = album_artist
+                if year:
+                    updates["date"] = year
+                if genre:
+                    updates["genre"] = genre
 
-        tr_info = read_track(dest_path)
-        updates: Dict[str, Optional[str]] = {
-            "album": album_title,
-            "album_artist": album_artist,
-            "disc_num": str(d_num),
-            "total_discs": str(d_tot),
-            "track_num": str(t_num),
-            "total_tracks": str(t_tot),
-        }
-        if not tr_info or not tr_info.artist.strip():
-            updates["artist"] = album_artist
-        if year:
-            updates["date"] = year
-        if genre:
-            updates["genre"] = genre
-
-        write_track_metadata(dest_path, updates, cover_bytes=existing_cover_bytes)
-        moved_count += 1
+                write_track_metadata(dest_path, updates, cover_bytes=existing_cover_bytes)
+                moved_count += 1
+            progress.advance(task)
 
     if existing_cover_bytes:
         mime, _, _ = get_image_info(existing_cover_bytes)
@@ -2753,8 +2991,7 @@ def action_group_into_collection(base_dir: Path):
 
 def manage_album_menu(group: AlbumGroup, base_dir: Path):
     while True:
-        refreshed_groups = scan_base_dir(base_dir)
-        current = next((g for g in refreshed_groups if g.key == group.key), None)
+        current = rescan_single_group(group, base_dir)
         if not current:
             return
         group = current
@@ -2849,7 +3086,7 @@ def main():
     show_all_files = False
 
     while True:
-        groups = scan_base_dir(base_dir)
+        groups = scan_base_dir(base_dir, show_progress=True)
         render_main_screen(base_dir, groups, show_all_files)
         undo_info = get_undo_summary(base_dir)
 
