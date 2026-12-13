@@ -93,7 +93,7 @@ SUPPORTED_EXTS = {
     ".aif",
 }
 
-USER_AGENT = "AlbumzManager/2.2 (https://andreos.org)"
+USER_AGENT = "AlbumzManager/2.3 (https://andreos.org)"
 
 IGNORED_MB_TAGS = {
     "seen live",
@@ -1400,7 +1400,7 @@ def scan_base_dir(base_dir: Path, show_progress: bool = True) -> List[AlbumGroup
 
 
 # ---------------------------------------------------------------------------
-# Interactive Terminal Checklist Selector (Arrow Keys + Spacebar + Bulk Toggle)
+# Interactive Terminal Checklist Selector (Alternate Screen + Single-Line Rows)
 # ---------------------------------------------------------------------------
 
 def parse_index_selection(raw: str, max_idx: int) -> List[int]:
@@ -1423,7 +1423,10 @@ def parse_index_selection(raw: str, max_idx: int) -> List[int]:
 
 
 def _read_keypress() -> str:
-    """Read a single keystroke (handles Up/Down/PgUp/PgDn arrows, Space, Enter, Esc, letters)."""
+    """
+    Read a single keystroke (handles Up/Down/PgUp/PgDn/Home/End, Space, Enter, Esc, letters).
+    Uses tty.setcbreak on POSIX so OPOST/ONLCR output newline handling stays intact.
+    """
     if os.name == "nt":
         ch = msvcrt.getch()
         if ch in (b"\x00", b"\xe0"):
@@ -1436,6 +1439,10 @@ def _read_keypress() -> str:
                 return "PGUP"
             if ch2 == b"Q":
                 return "PGDN"
+            if ch2 == b"G":
+                return "HOME"
+            if ch2 == b"O":
+                return "END"
             return ""
         if ch in (b"\r", b"\n"):
             return "ENTER"
@@ -1450,7 +1457,7 @@ def _read_keypress() -> str:
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     try:
-        tty.setraw(fd)
+        tty.setcbreak(fd)
         ch = os.read(fd, 1)
         if ch == b"\x03":
             raise KeyboardInterrupt
@@ -1470,10 +1477,18 @@ def _read_keypress() -> str:
                             return "UP"
                         if seq2 == b"B":
                             return "DOWN"
-                        if seq2 in (b"5", b"6"):
+                        if seq2 == b"H":
+                            return "HOME"
+                        if seq2 == b"F":
+                            return "END"
+                        if seq2 in (b"1", b"4", b"5", b"6"):
                             rlist3, _, _ = select.select([fd], [], [], 0.05)
                             if rlist3:
                                 os.read(fd, 1)
+                            if seq2 == b"1":
+                                return "HOME"
+                            if seq2 == b"4":
+                                return "END"
                             return "PGUP" if seq2 == b"5" else "PGDN"
             return "ESC"
         return ch.decode("utf-8", errors="ignore")
@@ -1490,7 +1505,8 @@ def _render_checklist_panel(
 ) -> Panel:
     selected_count = sum(1 for c in checked if c)
     term_height = max(18, console.size.height)
-    max_visible = max(6, term_height - 12)
+    # Reserve 14 lines for panel borders, subtitle, header, overflow notices, and footer
+    max_visible = max(5, term_height - 14)
 
     start = 0
     if len(groups) > max_visible:
@@ -1505,19 +1521,30 @@ def _render_checklist_panel(
         expand=True,
         padding=(0, 1),
     )
-    table.add_column("", width=2, justify="center")
-    table.add_column("Pick", width=5, justify="center")
-    table.add_column("#", width=4, justify="right", style="dim")
-    table.add_column("Album / Folder", ratio=3)
-    table.add_column("Artist", ratio=2)
-    table.add_column("Tracks", width=6, justify="right")
-    table.add_column("Year", width=6, justify="center")
-    table.add_column("Genre", width=15)
-    table.add_column("Art", width=5, justify="center")
-    table.add_column("Lyrics", width=7, justify="center")
+    table.add_column("", width=2, justify="center", no_wrap=True)
+    table.add_column("Pick", width=5, justify="center", no_wrap=True)
+    table.add_column("#", width=4, justify="right", style="dim", no_wrap=True)
+    table.add_column("Album / Folder", ratio=3, no_wrap=True, overflow="ellipsis")
+    table.add_column("Artist", ratio=2, no_wrap=True, overflow="ellipsis")
+    table.add_column("Tracks", width=6, justify="right", no_wrap=True)
+    table.add_column("Year", width=6, justify="center", no_wrap=True)
+    table.add_column("Genre", width=18, no_wrap=True, overflow="ellipsis")
+    table.add_column("Art", width=5, justify="center", no_wrap=True)
+    table.add_column("Lyrics", width=7, justify="center", no_wrap=True)
 
     if start > 0:
-        table.add_row("", "", "", Text(f"↑ {start} more album(s) above...", style="dim italic"), "", "", "", "", "", "")
+        table.add_row(
+            "",
+            "",
+            "",
+            Text(f"↑ {start} more album(s) above...", style="dim italic", no_wrap=True, overflow="ellipsis"),
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        )
 
     for idx in range(start, end):
         g = groups[idx]
@@ -1551,11 +1578,11 @@ def _render_checklist_panel(
             pointer,
             box_txt,
             str(idx + 1),
-            Text(g.display_album, style=alb_style),
-            Text(g.display_artist, style=art_style),
+            Text(g.display_album, style=alb_style, no_wrap=True, overflow="ellipsis"),
+            Text(g.display_artist, style=art_style, no_wrap=True, overflow="ellipsis"),
             str(len(g.tracks)),
             g.display_year or "-",
-            Text(g.display_genre or "-", style="yellow" if g.display_genre else "dim"),
+            Text(g.display_genre or "-", style="yellow" if g.display_genre else "dim", no_wrap=True, overflow="ellipsis"),
             art_badge,
             lyr_badge,
             style=row_style,
@@ -1566,7 +1593,7 @@ def _render_checklist_panel(
             "",
             "",
             "",
-            Text(f"↓ {len(groups) - end} more album(s) below...", style="dim italic"),
+            Text(f"↓ {len(groups) - end} more album(s) below...", style="dim italic", no_wrap=True, overflow="ellipsis"),
             "",
             "",
             "",
@@ -1578,11 +1605,11 @@ def _render_checklist_panel(
     controls = Text.assemble(
         ("Selected: ", "bold white"),
         (f"{selected_count}/{len(groups)}", "bold bright_green" if selected_count else "bold yellow"),
-        ("   |   ", "dim"),
+        ("  |  ", "dim"),
         ("[↑/↓]", "bold bright_yellow"),
         (" Move  ", "dim white"),
         ("[Space]", "bold bright_yellow"),
-        (" Check/Uncheck  ", "dim white"),
+        (" Check  ", "dim white"),
         ("[A]", "bold bright_yellow"),
         (" All  ", "dim white"),
         ("[N]", "bold bright_yellow"),
@@ -1590,16 +1617,18 @@ def _render_checklist_panel(
         ("[I]", "bold bright_yellow"),
         (" Invert  ", "dim white"),
         ("[/]", "bold bright_yellow"),
-        (" Toggle #s  ", "dim white"),
+        (" #s  ", "dim white"),
         ("[Enter]", "bold bright_green"),
         (" Confirm  ", "dim white"),
         ("[Q/Esc]", "bold red"),
         (" Cancel", "dim white"),
+        no_wrap=True,
+        overflow="ellipsis",
     )
 
     body = Table.grid(expand=True)
     if subtitle:
-        body.add_row(Text(subtitle, style="dim white"))
+        body.add_row(Text(subtitle, style="dim white", no_wrap=True, overflow="ellipsis"))
     body.add_row(table)
     body.add_row(controls)
 
@@ -1634,19 +1663,24 @@ def select_albums_checklist(
     with Live(
         _render_checklist_panel(groups, checked, cursor, title, subtitle),
         console=console,
-        refresh_per_second=20,
-        transient=True,
+        screen=True,
+        auto_refresh=False,
     ) as live:
+        live.refresh()
         while True:
             key = _read_keypress()
             if key in ("UP", "k", "K"):
-                cursor = (cursor - 1) % len(groups)
+                cursor = max(0, cursor - 1)
             elif key in ("DOWN", "j", "J"):
-                cursor = (cursor + 1) % len(groups)
+                cursor = min(len(groups) - 1, cursor + 1)
             elif key == "PGUP":
-                cursor = max(0, cursor - 10)
+                cursor = max(0, cursor - 12)
             elif key == "PGDN":
-                cursor = min(len(groups) - 1, cursor + 10)
+                cursor = min(len(groups) - 1, cursor + 12)
+            elif key in ("HOME", "g"):
+                cursor = 0
+            elif key in ("END", "G"):
+                cursor = len(groups) - 1
             elif key in ("SPACE", "x", "X"):
                 checked[cursor] = not checked[cursor]
             elif key in ("a", "A"):
@@ -1685,7 +1719,7 @@ def select_albums_checklist(
             elif key in ("ESC", "q", "Q"):
                 return None
 
-            live.update(_render_checklist_panel(groups, checked, cursor, title, subtitle))
+            live.update(_render_checklist_panel(groups, checked, cursor, title, subtitle), refresh=True)
 
 
 # ---------------------------------------------------------------------------
